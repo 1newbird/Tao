@@ -4,9 +4,9 @@ import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 import "./profile-ui.css";
-import { catalogWithEditor, editorConfiguration, emptyConfiguration, exportProfile, mergeCatalog, safeSnapshot, workspaceKey } from "./agent-profiles";
+import { catalogWithEditor, catalogWithoutProfile, editorConfiguration, emptyConfiguration, exportProfile, mergeCatalog, safeSnapshot, workspaceKey } from "./agent-profiles";
 import type { AgentCatalog, AgentProfile, AgentSnapshot, CustomToolConfiguration, CustomToolPermissionMode, RuntimeConfiguration, ToolPermissionConfiguration } from "./agent-profiles";
-import { AgentIcon, ConversationProfileMenu, ProfileActionMenu } from "./ProfileMenu";
+import { AgentIcon, ConversationProfileMenu, DeleteProfileDialog, ProfileActionMenu } from "./ProfileMenu";
 import { DelegationSettings } from "./DelegationSettings";
 const ExecutionSettings = lazy(() => import("./ExecutionSettings").then((module) => ({ default: module.ExecutionSettings })));
 import { CompactionSettings } from "./CompactionSettings";
@@ -21,6 +21,12 @@ import { HelpGuide } from "./HelpGuide";
 import { ACCENT_OPTIONS, accentStyle } from "./appearance";
 import { resolvePanelLayout } from "./panel-layout";
 import { MarkdownContent } from "./MarkdownContent";
+const ChatRoomView = lazy(() => import("./ChatRoom"));
+import type { ChatRoom } from "./chat-rooms";
+import { useChatRooms } from "./useChatRooms";
+import { RoomHistoryItem, RoomIcon } from "./RoomHistoryItem";
+import { buildProviderTemplates, configuredModelChoices, isProviderApi, taoThinkingLevels, thinkingLevelLabel } from "./provider-models";
+import type { ModelInfo, ProviderApi, ProviderModel, ProviderProfile } from "./provider-models";
 import { useFollowScroll } from "./useFollowScroll";
 import { usePromptRuns } from "./usePromptRuns";
 import { latestPromptRun, newerRun, runBlocksSubmission, runStatus } from "./prompt-run-state";
@@ -83,28 +89,12 @@ interface AppSettings {
   provider: string;
   model: string;
   baseUrl: string;
-  api: "openai-completions" | "openai-responses";
+  api: ProviderApi;
   thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   permissionTimeoutMs: number;
   accentColor: AccentColor;
   theme: ThemeMode;
   providers: ProviderProfile[];
-}
-
-interface ProviderModel {
-  id: string;
-  name: string;
-  reasoning: boolean;
-  contextWindow?: number;
-  maxTokens?: number;
-}
-
-interface ProviderProfile {
-  id: string;
-  name: string;
-  baseUrl: string;
-  api: AppSettings["api"];
-  models: ProviderModel[];
 }
 
 interface AppState {
@@ -121,16 +111,6 @@ interface SaveSettingsResult {
   settings: AppSettings;
   apiKeyConfigured: boolean;
   providerAuthConfigured: Record<string, boolean>;
-}
-
-interface ModelInfo {
-  provider: string;
-  id: string;
-  name: string;
-  reasoning: boolean;
-  api: AppSettings["api"];
-  contextWindow?: number;
-  maxTokens?: number;
 }
 
 interface ConnectionTestResult {
@@ -249,7 +229,7 @@ interface PermissionPrompt {
 
 type QueueBehavior = "steer" | "follow_up";
 type ExportFormat = "markdown" | "json" | "text";
-type MainView = "chat" | "customization" | "settings";
+type MainView = "chat" | "room" | "customization" | "settings";
 type CustomizationSection = "overview" | "prompt" | "context" | "execution" | "agent" | "skills" | "web" | "mcp";
 type SettingsSection = "models" | "appearance" | "language" | "data" | "runtime" | "about" | "help";
 type AccentColor = "tao" | "developer" | "ocean" | "amber" | "graphite";
@@ -264,8 +244,6 @@ const BUILTIN_TOOL_OPTIONS = [
   ["find", "搜索文件"],
   ["ls", "读取目录"],
 ] as const;
-
-const DEFAULT_BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write"];
 
 const THEME_OPTIONS: Array<{
   id: ThemeMode;
@@ -378,6 +356,7 @@ interface WorkspaceFile {
   path: string;
   content: string;
   language: string;
+  note?: string;
   size: number;
 }
 
@@ -411,63 +390,22 @@ function clampLayoutWidth(value: number, min: number, max: number, fallback: num
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 }
 
-function providerModelFromInfo(model: ModelInfo): ProviderModel {
-  return {
-    id: model.id,
-    name: model.name,
-    reasoning: model.reasoning,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-  };
-}
-
 function providerProfileFor(
   settings: AppSettings,
   models: ModelInfo[],
   providerId: string,
 ): ProviderProfile {
   const stored = settings.providers.find((provider) => provider.id === providerId);
-  const listedModels = models
-    .filter((model) => model.provider === providerId)
-    .map(providerModelFromInfo);
-  if (stored) {
-    const mergedModels = [...stored.models];
-    for (const model of listedModels) {
-      if (!mergedModels.some((item) => item.id === model.id)) mergedModels.push(model);
-    }
-    return { ...stored, models: mergedModels };
-  }
-  if (providerId === settings.provider) {
-    return {
-      id: providerId,
-      name: providerId,
-      baseUrl: settings.baseUrl,
-      api: settings.api,
-      models: listedModels,
-    };
-  }
+  if (stored) return stored;
+  // Historical conversations can still refer to a provider removed from settings.
+  const api = providerId === settings.provider ? settings.api : models.find((model) => model.provider === providerId)?.api;
   return {
     id: providerId,
     name: providerId,
-    baseUrl: "",
-    api: listedModels[0] ? models.find((model) => model.provider === providerId)?.api ?? "openai-completions" : "openai-completions",
-    models: listedModels,
+    baseUrl: providerId === settings.provider ? settings.baseUrl : "",
+    api: isProviderApi(api) ? api : "openai-completions",
+    models: [],
   };
-}
-
-function mergeProviderProfiles(settings: AppSettings, models: ModelInfo[]) {
-  const providerIds = new Set<string>([
-    settings.provider,
-    ...settings.providers.map((provider) => provider.id),
-    ...models.map((model) => model.provider),
-  ]);
-  return [...providerIds]
-    .map((providerId) => providerProfileFor(settings, models, providerId))
-    .sort((left, right) =>
-      Number(right.id === settings.provider) - Number(left.id === settings.provider)
-      || left.name.localeCompare(right.name)
-      || left.id.localeCompare(right.id),
-    );
 }
 
 function conversationConfiguration(
@@ -493,7 +431,111 @@ function upsertProviderProfile(providers: ProviderProfile[], profile: ProviderPr
   return providers.map((provider, providerIndex) => providerIndex === index ? profile : provider);
 }
 
-function sortConversations(conversations: Conversation[]) {
+function withInitialProvider(settings: AppSettings): AppSettings {
+  const current = settings.providers.find((provider) => provider.id === settings.provider);
+  const provider = current?.models.length ? current : settings.providers.find((item) => item.models.length);
+  if (!provider || (provider.id === settings.provider && provider.models.some((model) => model.id === settings.model))) return settings;
+  return { ...settings, provider: provider.id, baseUrl: provider.baseUrl, api: provider.api, model: provider.models[0].id };
+}
+
+function providerTemplateUrl(templates: ProviderProfile[], profile: ProviderProfile) {
+  const vendor = templates.filter((template) => template.id === profile.id);
+  const matching = vendor.filter((template) => template.api === profile.api);
+  const addresses = new Set((matching.length ? matching : vendor).map((template) => template.baseUrl));
+  if (addresses.size === 1) return [...addresses][0];
+}
+
+function ProviderFields({ profile, onChange, editableId = false, defaultUrl = "" }: {
+  profile: ProviderProfile;
+  onChange: (patch: Partial<ProviderProfile>) => void;
+  editableId?: boolean;
+  defaultUrl?: string;
+}) {
+  return <div className="settings-card-inner two-column-settings">
+    <label className="setting-field"><span>Provider ID</span>
+      <input required readOnly={!editableId} value={profile.id} onChange={(event) => onChange({ id: event.currentTarget.value })} />
+      <small>{editableId ? "用于关联认证和会话，添加后固定。" : "用于关联认证和会话。"}</small>
+    </label>
+    <label className="setting-field"><span>显示名称</span>
+      <input value={profile.name} placeholder={profile.id} onChange={(event) => onChange({ name: event.currentTarget.value })} />
+    </label>
+    <label className="setting-field"><span>Base URL</span>
+      <input type="url" autoComplete="off" value={profile.baseUrl} required={editableId}
+        placeholder={defaultUrl || "https://example.com/v1"} onChange={(event) => onChange({ baseUrl: event.currentTarget.value })} />
+      {defaultUrl && <small>默认地址为 {defaultUrl}</small>}
+    </label>
+    <label className="setting-field"><span>API 协议</span><select value={profile.api} onChange={(event) => onChange({ api: event.currentTarget.value as AppSettings["api"] })}>
+      <option value="openai-completions">OpenAI Chat Completions</option>
+      <option value="openai-responses">OpenAI Responses</option>
+      <option value="anthropic-messages">Anthropic Messages</option>
+      <option value="google-generative-ai">Google Generative AI</option>
+    </select></label>
+  </div>;
+}
+
+function AddProviderForm({ templates, configured, onAdd, onCancel }: {
+  templates: ProviderProfile[];
+  configured: ProviderProfile[];
+  onAdd: (profile: ProviderProfile, key: string) => void;
+  onCancel: () => void;
+}) {
+  const [source, setSource] = useState("");
+  const [profile, setProfile] = useState<ProviderProfile | null>(null);
+  const [key, setKey] = useState("");
+  const custom = source === "custom";
+  const exists = (id: string) => configured.some((provider) => provider.id === id);
+  const available = templates.filter((provider) => !exists(provider.id));
+  const duplicate = !!profile && exists(profile.id.trim());
+  const templateKey = (provider: ProviderProfile) => JSON.stringify([provider.id, provider.api, provider.baseUrl]);
+
+  function selectSource(value: string) {
+    setSource(value);
+    setKey("");
+    if (value !== "custom") {
+      setProfile(templates.find((provider) => templateKey(provider) === value) || null);
+      return;
+    }
+    let id = "custom-provider";
+    let suffix = 1;
+    while (exists(id) || templates.some((template) => template.id === id)) id = "custom-provider-" + ++suffix;
+    setProfile({ id, name: "", baseUrl: "", api: "openai-completions", models: [] });
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!profile || duplicate || !profile.id.trim() || (custom && !profile.baseUrl.trim())) return;
+    const id = profile.id.trim();
+    const baseUrl = profile.baseUrl.trim().replace(/\/+$/, "");
+    onAdd({ ...profile, id, name: profile.name.trim() || id, baseUrl, models: [] }, key.trim());
+  }
+
+  return <form id="provider-add-form" className="settings-card provider-add-form" onSubmit={submit}
+    onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); onCancel(); } }}>
+    <label className="setting-field"><span>选择厂商</span>
+      <select autoFocus value={source} onChange={(event) => selectSource(event.currentTarget.value)}>
+        <option value="" disabled>请选择厂商</option>
+        {available.length > 0 && <optgroup label="内置厂商">{available.map((provider) =>
+          <option key={templateKey(provider)} value={templateKey(provider)}>{provider.name || provider.id}
+            {available.some((other) => other !== provider && other.id === provider.id) ? " · " + provider.api + " · " + provider.baseUrl : ""}
+          </option>)}</optgroup>}
+        <option value="custom">自定义 Provider</option>
+      </select>
+    </label>
+    {profile && <>
+      <ProviderFields profile={profile} editableId={custom} onChange={(patch) => setProfile({ ...profile, ...patch })} />
+      {duplicate && <p className="connection-result error" role="alert">这个 Provider ID 已添加，请更换 ID 或编辑已有配置。</p>}
+      <label className="setting-field"><span>API key</span>
+        <input type="password" autoComplete="new-password" value={key} onChange={(event) => setKey(event.currentTarget.value)} placeholder="输入 API key" />
+      </label>
+    </>}
+    <div className="provider-add-actions">
+      <button className="secondary-button" type="button" onClick={onCancel}>取消</button>
+      <button className="primary-button" type="submit" disabled={!profile || !profile.id.trim() || duplicate || (custom && !profile.baseUrl.trim())}>添加到配置</button>
+    </div>
+  </form>;
+}
+
+function sortConversations<T extends { pinned: boolean; updatedAt: number }>(conversations: T[]) {
   return [...conversations].sort((left, right) =>
     Number(right.pinned) - Number(left.pinned) || right.updatedAt - left.updatedAt,
   );
@@ -777,17 +819,6 @@ function permissionTimeoutSeconds(timeoutMs?: number) {
   const numeric = Number(timeoutMs);
   if (!Number.isFinite(numeric)) return 60;
   return Math.round(Math.min(600_000, Math.max(5_000, numeric)) / 1000);
-}
-
-function thinkingLevelLabel(level: AppSettings["thinkingLevel"]) {
-  if (level === "off") return "关闭思考";
-  if (level === "minimal") return "极简";
-  if (level === "low") return "低";
-  if (level === "medium") return "中";
-  if (level === "high") return "高";
-  if (level === "xhigh") return "极高";
-  if (level === "max") return "最大";
-  return level;
 }
 
 function traceFromPayload(payload: TaoRuntimeEvent): TraceItem | null {
@@ -1095,6 +1126,8 @@ function promptStream(requestId: string, startedAt: number, status: string): Str
 }
 
 function App() {
+  const roomState = useChatRooms();
+  const [roomToDelete, setRoomToDelete] = useState<ChatRoom | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState("");
   const [settings, setSettings] = useState<AppSettings>({
@@ -1114,20 +1147,17 @@ function App() {
     && window.matchMedia("(prefers-color-scheme: dark)").matches
   ));
   const [models, setModels] = useState<ModelInfo[]>([]);
-  const [apiKey, setApiKey] = useState("");
+  const [savedSettings, setSavedSettings] = useState(settings);
+  const [templateDirectory, setTemplateDirectory] = useState<ModelInfo[] | null>(null);
+  const providerTemplates = useMemo(() => buildProviderTemplates(templateDirectory ?? []), [templateDirectory]);
   const [apiKeyConfigured, setApiKeyConfigured] = useState(false);
   const [providerAuthConfigured, setProviderAuthConfigured] = useState<Record<string, boolean>>({});
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
   const [selectedSettingsProvider, setSelectedSettingsProvider] = useState("openai");
   const [expandedProviderId, setExpandedProviderId] = useState<string | null>("openai");
-  const [providerModelSelections, setProviderModelSelections] = useState<Record<string, string>>({});
-  const [providerDraft, setProviderDraft] = useState<ProviderProfile>({
-    id: "openai",
-    name: "openai",
-    baseUrl: "",
-    api: "openai-completions",
-    models: [],
-  });
+  const [addingProvider, setAddingProvider] = useState(false);
+  const providerAddButton = useRef<HTMLButtonElement>(null);
+  const connectionTestVersion = useRef(0);
   const [input, setInput] = useState("");
   const [queueBehavior, setQueueBehavior] = useState<QueueBehavior>("steer");
   const [preparingIds, setPreparingIds] = useState<Record<string, boolean>>({});
@@ -1147,6 +1177,8 @@ function App() {
   const [catalogDraft, setCatalogDraft] = useState(agentCatalog);
   const [selectedProfileId, setSelectedProfileId] = useState("default");
   const [catalogSaving, setCatalogSaving] = useState(false);
+  const [profileToDelete, setProfileToDelete] = useState<AgentProfile | null>(null);
+  const [profileDeleteError, setProfileDeleteError] = useState("");
   const [profileImportOpen, setProfileImportOpen] = useState(false);
   const [profileImportText, setProfileImportText] = useState("");
   const editedCatalog = useMemo(() => catalogWithEditor(catalogDraft, selectedProfileId, runtimeDraft), [catalogDraft, selectedProfileId, runtimeDraft]);
@@ -1190,6 +1222,8 @@ function App() {
   const [workspaceFileError, setWorkspaceFileError] = useState("");
   const [workspacePreviewMode, setWorkspacePreviewMode] = useState<WorkspacePreviewMode>("file");
   const [workspaceMarkdownViewMode, setWorkspaceMarkdownViewMode] = useState<WorkspaceMarkdownViewMode>("preview");
+  const directoryRequest = useRef(0);
+  const previewRequest = useRef(0);
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("tao.layout") ?? "{}") as { sidebarWidth?: number };
@@ -1525,6 +1559,34 @@ function App() {
     setNotice({ conversationId: null, text: "" });
   }
 
+  function openRoom(id = "") {
+    setFilesExpanded(false);
+    setRuntimeOpen(false);
+    roomState.setId(id);
+    roomState.setError("");
+    setMainView("room");
+  }
+
+  useEffect(() => {
+    if (mainView !== "customization" || loading || catalogSaving || catalogDirty) return;
+    let active = true;
+    function refresh() {
+      void invoke<AgentCatalog>("get_agent_catalog").then((catalog) => {
+        if (!active || catalog.revision <= agentCatalog.revision) return;
+        const id = catalog.profiles.some((p) => p.id === selectedProfileId) ? selectedProfileId : catalog.defaultProfileId;
+        setAgentCatalog(catalog);
+        setCatalogDraft(catalog);
+        setSelectedProfileId(id);
+        setRuntimeDraft(editorConfiguration(catalog, id));
+      }).catch((error) => {
+        if (active) setNotice({ conversationId: null, text: "刷新助手名单失败：" + String(error) });
+      });
+    }
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [mainView, loading, catalogSaving, catalogDirty, agentCatalog.revision, selectedProfileId]);
+
   useEffect(() => {
     if (initialized.current) return;
     initialized.current = true;
@@ -1541,6 +1603,7 @@ function App() {
         activeIdRef.current = initialId;
         setActiveId(initialId);
         setSettings(state.settings);
+        setSavedSettings(state.settings);
         setAgentCatalog(state.agentCatalog);
         setCatalogDraft(state.agentCatalog);
         setSelectedProfileId(state.agentCatalog.defaultProfileId);
@@ -1911,6 +1974,8 @@ function App() {
     permissionRequest && permissionRequest.conversationId !== activeId,
   );
   const activeWorkspacePath = activeConversation?.workspacePath ?? "";
+  const previewWorkspacePath = mainView === "room" ? roomState.room?.workspacePath || null : activeWorkspacePath;
+  const previewOwner = mainView === "room" ? roomState.id : activeId;
   const projectAgentDefault = agentCatalog.workspaceDefaults.find((item) => item.workspacePath === workspaceKey(activeWorkspacePath));
   const lastAssistantMessage = useMemo(() => {
     if (!activeConversation) return undefined;
@@ -1922,12 +1987,12 @@ function App() {
   }, [activeConversation]);
   const normalizedSearch = conversationSearch.trim().toLocaleLowerCase();
   const conversationGroups = useMemo(() => {
-    const groups = new Map<string, Conversation[]>();
-    for (const conversation of sortConversations(conversations)) {
+    const groups = new Map<string, (Conversation | ChatRoom)[]>();
+    for (const conversation of sortConversations([...conversations, ...roomState.rooms])) {
       if (normalizedSearch) {
         const haystack = [
           conversation.title,
-          conversation.workspaceName,
+          "workspaceName" in conversation ? conversation.workspaceName : conversation.members.map((m) => m.name).join(" "),
           conversation.workspacePath,
           ...conversation.messages.map((message) => message.content),
         ].join("\n").toLocaleLowerCase();
@@ -1937,40 +2002,44 @@ function App() {
       groups.set(key, [...(groups.get(key) ?? []), conversation]);
     }
     return [...groups.entries()]
-      .map(([key, items]) => ({
+      .map(([key, items]) => {
+        const ordinary = items.find((item): item is Conversation => "workspaceName" in item);
+        return {
         key,
         path: key === "__none__" ? "" : key,
-        label: key === "__none__" ? "未选择工作区" : (items[0]?.workspaceName || workspaceLabel(key)),
-        workspaceName: items[0]?.workspaceName || "",
+        label: key === "__none__" ? "未选择工作区" : (ordinary?.workspaceName || workspaceLabel(key)),
+        workspaceName: ordinary?.workspaceName || "",
+        canRename: Boolean(ordinary),
         conversations: items,
-      }))
+        };
+      })
       .sort((left, right) => {
         if (left.key === "__none__") return 1;
         if (right.key === "__none__") return -1;
         return (right.conversations[0]?.updatedAt ?? 0) - (left.conversations[0]?.updatedAt ?? 0);
       });
-  }, [conversations, normalizedSearch]);
-  const providerProfiles = useMemo(
-    () => mergeProviderProfiles(settings, models),
-    [models, settings],
-  );
-  const settingsProviderProfiles = useMemo(() => {
-    const savedIds = new Set(settings.providers.map((provider) => provider.id));
-    const savedProfiles = settings.providers
-      .map((provider) => providerProfiles.find((profile) => profile.id === provider.id) ?? provider)
-      .filter((provider, index, list) => list.findIndex((item) => item.id === provider.id) === index);
-    const builtInProfiles = providerProfiles.filter((provider) => !savedIds.has(provider.id));
-    return [...savedProfiles, ...builtInProfiles];
-  }, [providerProfiles, settings.providers]);
-  const selectedSettingsProfile = useMemo(
-    () => providerProfiles.find((provider) => provider.id === selectedSettingsProvider)
-      ?? providerProfileFor(settings, models, selectedSettingsProvider),
-    [models, providerProfiles, selectedSettingsProvider, settings],
-  );
-  const defaultProviderProfile = providerProfileFor(settings, models, settings.provider);
-  const defaultProviderModels = defaultProviderProfile.models;
+  }, [conversations, roomState.rooms, normalizedSearch]);
+  const providerProfiles = savedSettings.providers;
+  const settingsProviderProfiles = settings.providers;
+  const defaultModelChoices = useMemo(() => configuredModelChoices(providerProfiles), [providerProfiles]);
+  const configuredDefault = editorProfile?.defaultModel;
+  const defaultModelValue = configuredDefault ? JSON.stringify([configuredDefault.provider, configuredDefault.model]) : "";
+  const missingDefaultModel = configuredDefault && !defaultModelChoices.some((choice) => choice.value === defaultModelValue);
+
+  useEffect(() => {
+    if (mainView !== "settings" || settingsSection !== "models" || templateDirectory !== null) return;
+    let active = true;
+    void invoke<ModelInfo[]>("list_provider_templates")
+      .then((directory) => { if (active) setTemplateDirectory(directory); })
+      .catch((error) => { if (active) setNotice({ conversationId: null, text: "厂商预设加载失败：" + String(error) }); });
+    return () => { active = false; };
+  }, [mainView, settingsSection, templateDirectory]);
+  const providerDraft = settingsProviderProfiles.find((provider) => provider.id === selectedSettingsProvider);
+  const apiKey = typeof apiKeys[selectedSettingsProvider] === "string" ? apiKeys[selectedSettingsProvider] : "";
+  const defaultProviderProfile = settingsProviderProfiles.find((provider) => provider.id === settings.provider);
+  const defaultProviderModels = defaultProviderProfile?.models ?? [];
   const activeConversationProfile = activeConversation
-    ? providerProfileFor(settings, models, activeConversation.provider)
+    ? providerProfileFor(savedSettings, models, activeConversation.provider)
     : undefined;
   const activeConversationModels = activeConversationProfile?.models ?? [];
   const activeModelName = activeConversation
@@ -1978,11 +2047,6 @@ function App() {
     : "未选择模型";
   const activeProviderName = activeConversationProfile?.name ?? activeConversation?.provider ?? "Provider";
 
-  useEffect(() => {
-    setProviderDraft(selectedSettingsProfile);
-    setApiKey(apiKeys[selectedSettingsProvider] ?? "");
-    setConnectionStatus(null);
-  }, [apiKeys, selectedSettingsProfile, selectedSettingsProvider]);
   const activeStream = streams[activeId];
   const activeRun = promptRuns.runs[activeId];
   const canAppendToActive = activeRun?.state === "running" && !promptRuns.uncertain[activeId];
@@ -2008,12 +2072,19 @@ function App() {
     return () => window.clearInterval(timer);
   }, [anyConversationGenerating]);
 
-  useEffect(() => {
-    if (!runtimeOpen || rightPanelView !== "files" || !activeConversation) return;
+  useLayoutEffect(() => {
+    setWorkspaceListing(null);
     setWorkspaceFile(null);
     setWorkspaceFileError("");
-    void loadWorkspaceDirectory("");
-  }, [activeConversation?.id, activeWorkspacePath, rightPanelView, runtimeOpen]);
+    setWorkspaceError("");
+    setWorkspaceLoading(false);
+    setWorkspaceFileLoading(false);
+    setWorkspacePreviewMode("file");
+    if (runtimeOpen && rightPanelView === "files" && previewWorkspacePath !== null && previewOwner) {
+      void loadWorkspaceDirectory("");
+    }
+    return () => { directoryRequest.current++; previewRequest.current++; };
+  }, [mainView, previewOwner, previewWorkspacePath, rightPanelView, runtimeOpen]);
 
   const pageTitle = mainView === "chat"
     ? (activeConversation?.title || "Tao")
@@ -2046,7 +2117,7 @@ function App() {
         searchInputRef.current?.focus();
         return;
       }
-      if (event.key === "Escape" && activeConversationGenerating) {
+      if (event.key === "Escape" && mainView === "chat" && activeConversationGenerating) {
         event.preventDefault();
         void abortGeneration();
         return;
@@ -2058,7 +2129,7 @@ function App() {
     };
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
-  }, [activeConversationGenerating, activeConversation]);
+  }, [activeConversationGenerating, activeConversation, mainView]);
 
   async function createConversation() {
     setNotice({ conversationId: null, text: "" });
@@ -2103,11 +2174,11 @@ function App() {
     if (generatingRef.current.has(activeConversation.id) || preparingRef.current.has(activeConversation.id)) return;
 
     const provider = changes.provider ?? activeConversation.provider;
-    const profile = providerProfileFor(settings, models, provider);
-    if (changes.provider && changes.provider !== activeConversation.provider && profile.models.length === 0) {
+    const profile = providerProfileFor(savedSettings, models, provider);
+    if (changes.provider && changes.provider !== activeConversation.provider && !profile.models.length) {
       setNotice({
         conversationId: activeConversation.id,
-        text: "请先测试连接并获取该 Provider 的模型列表。",
+        text: "请先在该 Provider 的设置中测试连接，获取模型后保存。",
       });
       return;
     }
@@ -2165,38 +2236,30 @@ function App() {
     }
   }
 
-  function addProvider() {
-    const baseId = "custom-provider";
-    let suffix = 1;
-    let id = baseId;
-    while (providerProfiles.some((provider) => provider.id === id)) {
-      suffix += 1;
-      id = `${baseId}-${suffix}`;
-    }
-    const profile: ProviderProfile = {
-      id,
-      name: id,
-      baseUrl: "",
-      api: "openai-completions",
-      models: [],
-    };
-    setSettings((current) => ({
-      ...current,
-      providers: [profile, ...current.providers],
-    }));
-    setSelectedSettingsProvider(id);
-    setExpandedProviderId(id);
-    setApiKey("");
+  function resetProviderTest() {
+    connectionTestVersion.current += 1;
     setConnectionStatus(null);
+    setTestingConnection(false);
+  }
+
+  function addProvider(profile: ProviderProfile, key: string) {
+    setSettings((current) => {
+      if (current.providers.some((item) => item.id === profile.id)) return current;
+      const providers = [...current.providers, profile];
+      return withInitialProvider({ ...current, providers });
+    });
+    if (key) setApiKeys((current) => ({ ...current, [profile.id]: key }));
+    selectSettingsProvider(profile.id);
+    setAddingProvider(false);
+    setNotice({ conversationId: null, text: "已添加到配置，点击「保存设置」后生效。" });
   }
 
   function removeProvider(providerId: string) {
-    if (providerId === settings.provider) {
-      setNotice({ conversationId: null, text: "Default Provider cannot be removed." });
+    if (providerId === settings.provider && defaultProviderModels.length) {
+      setNotice({ conversationId: null, text: "请先切换新会话默认 Provider。" });
       return;
     }
     if (!settings.providers.some((provider) => provider.id === providerId)) {
-      setNotice({ conversationId: null, text: "内置 Provider 不能删除。" });
       return;
     }
     if (conversations.some((conversation) => conversation.provider === providerId)) {
@@ -2206,19 +2269,14 @@ function App() {
       });
       return;
     }
-    const fallback = providerProfiles.find((provider) => provider.id !== providerId);
-    if (!fallback) {
-      setNotice({ conversationId: null, text: "Keep at least one Provider." });
-      return;
-    }
+    const fallback = settingsProviderProfiles.find((provider) => provider.id !== providerId);
     setSettings((current) => ({
       ...current,
       providers: current.providers.filter((provider) => provider.id !== providerId),
     }));
-    setModels((current) => current.filter((model) => model.provider !== providerId));
     if (selectedSettingsProvider === providerId) {
-      setSelectedSettingsProvider(fallback.id);
-      setExpandedProviderId(fallback.id);
+      setSelectedSettingsProvider(fallback?.id ?? "");
+      setExpandedProviderId(fallback?.id ?? null);
     } else if (expandedProviderId === providerId) {
       setExpandedProviderId(null);
     }
@@ -2227,13 +2285,17 @@ function App() {
       delete next[providerId];
       return next;
     });
-    setConnectionStatus(null);
+    resetProviderTest();
   }
 
   function updateProviderDraft(patch: Partial<ProviderProfile>) {
+    if (!providerDraft) return;
     const next = { ...providerDraft, ...patch };
-    setProviderDraft(next);
-    setSettings((settingsCurrent) => ({
+    if (next.baseUrl.trim().replace(/\/+$/, "") !== providerDraft.baseUrl.trim().replace(/\/+$/, "") || next.api !== providerDraft.api) {
+      next.models = [];
+    }
+    resetProviderTest();
+    setSettings((settingsCurrent) => withInitialProvider({
       ...settingsCurrent,
       providers: upsertProviderProfile(settingsCurrent.providers, next),
       ...(next.id === settingsCurrent.provider
@@ -2246,13 +2308,9 @@ function App() {
   }
 
   function selectSettingsProvider(providerId: string) {
-    const profile = providerProfiles.find((provider) => provider.id === providerId)
-      ?? providerProfileFor(settings, models, providerId);
     setSelectedSettingsProvider(providerId);
     setExpandedProviderId(providerId);
-    setProviderDraft(profile);
-    setApiKey(apiKeys[providerId] ?? "");
-    setConnectionStatus(null);
+    resetProviderTest();
   }
 
   function toggleProviderCard(providerId: string) {
@@ -2263,25 +2321,16 @@ function App() {
     selectSettingsProvider(providerId);
   }
 
-  function setDefaultProvider(providerId: string, modelId?: string) {
-    const profile = providerProfileFor(settings, models, providerId);
-    if (profile.models.length === 0) {
-      setNotice({
-        conversationId: null,
-        text: "请先测试连接并获取该 Provider 的模型列表。",
-      });
-      return;
-    }
+  function setDefaultProvider(providerId: string) {
+    const profile = settingsProviderProfiles.find((item) => item.id === providerId);
+    if (!profile?.models.length) return;
     setSettings((current) => ({
       ...current,
       provider: providerId,
-      model: modelId ?? profile.models[0]?.id ?? current.model,
+      model: profile.models[0].id,
       baseUrl: profile.baseUrl,
       api: profile.api,
     }));
-    if (modelId) {
-      setProviderModelSelections((current) => ({ ...current, [providerId]: modelId }));
-    }
     selectSettingsProvider(providerId);
   }
 
@@ -2329,7 +2378,7 @@ function App() {
 
   async function prepareConversation(
     conversation: Conversation,
-    configuration = conversationConfiguration(conversation, settings, models),
+    configuration = conversationConfiguration(conversation, savedSettings, models),
   ) {
     if (preparingRef.current.has(conversation.id) || generatingRef.current.has(conversation.id)) return true;
     preparingRef.current.add(conversation.id);
@@ -2401,39 +2450,44 @@ function App() {
   }
 
   async function loadWorkspaceDirectory(relativePath = workspaceListing?.relativePath ?? "") {
-    const workspacePath = activeWorkspacePath;
+    if (previewWorkspacePath === null) return;
+    const request = ++directoryRequest.current;
     setWorkspaceLoading(true);
     setWorkspaceError("");
     try {
       const listing = await invoke<WorkspaceListing>("list_workspace", {
-        workspacePath,
+        workspacePath: previewWorkspacePath,
         relativePath,
       });
-      setWorkspaceListing(listing);
+      if (request === directoryRequest.current) setWorkspaceListing(listing);
     } catch (error: unknown) {
+      if (request !== directoryRequest.current) return;
       setWorkspaceError(String(error));
       setWorkspaceListing(null);
     } finally {
-      setWorkspaceLoading(false);
+      if (request === directoryRequest.current) setWorkspaceLoading(false);
     }
   }
 
   async function openWorkspaceFile(relativePath: string, mode: WorkspacePreviewMode = "file") {
-    const workspacePath = activeWorkspacePath;
+    if (previewWorkspacePath === null) return;
+    const request = ++previewRequest.current;
+    setWorkspaceFile(null);
     setWorkspacePreviewMode(mode);
     setWorkspaceFileLoading(true);
     setWorkspaceFileError("");
     try {
       const file = await invoke<WorkspaceFile>(mode === "diff" ? "read_workspace_diff" : "read_workspace_file", {
-        workspacePath,
+        workspacePath: previewWorkspacePath,
         relativePath,
       });
-      setWorkspaceFile(file);
+      if (request === previewRequest.current) setWorkspaceFile(file);
     } catch (error: unknown) {
+      if (request !== previewRequest.current) return;
       setWorkspaceFile(null);
       setWorkspaceFileError(String(error));
     } finally {
-      setWorkspaceFileLoading(false);
+      if (request === previewRequest.current) setWorkspaceFileLoading(false);
     }
   }
 
@@ -2532,23 +2586,24 @@ function App() {
 
   async function saveModelSettings() {
     setNotice({ conversationId: null, text: "" });
-    const submittedApiKeys = apiKey.trim()
-      ? { ...apiKeys, [selectedSettingsProvider]: apiKey }
-      : apiKeys;
+    const submittedApiKeys = apiKeys;
     try {
       const saved = await invoke<SaveSettingsResult>("save_settings", {
-        settings,
+        settings: withInitialProvider(settings),
         apiKeys: submittedApiKeys,
       });
       setSettings(saved.settings);
+      setSavedSettings(saved.settings);
+      setConnectionStatus(null);
       setApiKeyConfigured(saved.apiKeyConfigured);
       setProviderAuthConfigured(saved.providerAuthConfigured);
       setApiKeys((current) => {
         const next = { ...current };
-        delete next[selectedSettingsProvider];
+        for (const [id, submittedKey] of Object.entries(submittedApiKeys)) {
+          if (next[id] === submittedKey) delete next[id];
+        }
         return next;
       });
-      setApiKey("");
       setNotice({ conversationId: null, text: "全局设置已保存到 .tao。" });
       if (activeConversation) {
         setStartupStatus("已可输入");
@@ -2598,15 +2653,28 @@ function App() {
     setCatalogDraft((current) => ({ ...current, profiles: current.profiles.map((profile) => profile.id === selectedProfileId ? { ...profile, ...patch } : profile) }));
   }
 
-  function deleteAgentProfile() {
-    if (editedCatalog.profiles.length === 1 || selectedProfileId === editedCatalog.defaultProfileId) {
-      setNotice({ conversationId: null, text: "需保留默认组合，请先将其他组合设为默认。" }); return;
+  async function deleteAgentProfile() {
+    if (!profileToDelete || catalogSaving) return;
+    const { id, name } = profileToDelete;
+    const persisted = agentCatalog.profiles.some((profile) => profile.id === id);
+    setCatalogSaving(true);
+    setProfileDeleteError("");
+    try {
+      const draft = catalogWithoutProfile(editedCatalog, id);
+      if (persisted) {
+        // Submit only the removal. Other edits still belong to the authoring draft.
+        const saved = await invoke<AgentCatalog>("save_agent_catalog", { catalog: catalogWithoutProfile(agentCatalog, id) });
+        setAgentCatalog(saved);
+        draft.revision = saved.revision;
+      }
+      selectEditorProfile(draft.defaultProfileId, draft);
+      setProfileToDelete(null);
+      setNotice({ conversationId: null, text: persisted ? `已删除组合「${name}」。` : `已移除未保存的组合「${name}」。` });
+    } catch (error) {
+      setProfileDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCatalogSaving(false);
     }
-    const references = editedCatalog.profiles.filter((profile) => profile.id !== selectedProfileId && profile.configuration.delegation?.allowedProfileIds.includes(selectedProfileId));
-    if (references.length) { setNotice({ conversationId: null, text: `请先从以下组合的子代理列表移除此组合：${references.map((profile) => profile.name).join("、")}` }); return; }
-    const catalog = { ...editedCatalog, profiles: editedCatalog.profiles.filter((profile) => profile.id !== selectedProfileId), workspaceDefaults: editedCatalog.workspaceDefaults.filter((item) => item.profileId !== selectedProfileId) };
-    selectEditorProfile(catalog.defaultProfileId, catalog);
-    setNotice({ conversationId: null, text: "组合已从草稿移除，保存后生效。已有会话保留原配置。" });
   }
 
   async function reloadAgentCatalog() {
@@ -2862,6 +2930,8 @@ function App() {
   }
 
   async function testConnection() {
+    if (!providerDraft) return;
+    const version = ++connectionTestVersion.current;
     setConnectionStatus(null);
     setTestingConnection(true);
     try {
@@ -2869,51 +2939,38 @@ function App() {
         request: {
           providerId: providerDraft.id,
           providerName: providerDraft.name,
-          baseUrl: providerDraft.baseUrl,
-          apiKey: apiKeys[providerDraft.id] ?? apiKey,
+          baseUrl: providerDraft.baseUrl.trim() || providerTemplateUrl(providerTemplates, providerDraft) || "",
+          api: providerDraft.api,
+          apiKey,
         },
       });
-      const remoteModels: ModelInfo[] = result.models.map((model) => ({
-        provider: result.providerId,
-        id: model.id,
-        name: model.name,
-        reasoning: model.reasoning,
-        api: providerDraft.api,
-        contextWindow: model.contextWindow,
-        maxTokens: model.maxTokens,
-      }));
-      setModels((current) => [
-        ...current.filter((model) => model.provider !== result.providerId),
-        ...remoteModels,
-      ]);
+      if (version !== connectionTestVersion.current) return;
       const updatedProfile: ProviderProfile = {
         ...providerDraft,
         id: result.providerId,
         name: providerDraft.name.trim() || result.providerName,
         models: result.models,
       };
-      setProviderDraft(updatedProfile);
-      setSettings((current) => ({
+      setSettings((current) => withInitialProvider({
         ...current,
         providers: upsertProviderProfile(current.providers, updatedProfile),
         ...(current.provider === result.providerId
           ? {
               baseUrl: updatedProfile.baseUrl,
               api: updatedProfile.api,
-              model: updatedProfile.models.some((model) => model.id === current.model)
-                ? current.model
-                : updatedProfile.models[0]?.id ?? current.model,
             }
           : {}),
       }));
       setConnectionStatus({
         ok: true,
-        text: `连接成功，${result.latencyMs} ms，获取到 ${result.models.length} 个模型。`,
+        text: result.models.length
+          ? `连接成功（${result.latencyMs} ms），获取到 ${result.models.length} 个模型。保存设置后即可选择。`
+          : "连接成功，该服务未返回可选模型。",
       });
     } catch (error: unknown) {
-      setConnectionStatus({ ok: false, text: String(error) });
+      if (version === connectionTestVersion.current) setConnectionStatus({ ok: false, text: String(error) });
     } finally {
-      setTestingConnection(false);
+      if (version === connectionTestVersion.current) setTestingConnection(false);
     }
   }
 
@@ -3118,7 +3175,7 @@ function App() {
     await runPrompt(
       activeConversation,
       text,
-      conversationConfiguration(activeConversation, settings, models),
+      conversationConfiguration(activeConversation, savedSettings, models),
       { attachments: messageAttachments },
     );
     return;
@@ -3281,7 +3338,7 @@ function App() {
       >
         <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M7 4v12" /></svg>
       </button>
-      <button
+      {(mainView !== "room" || runtimeOpen) && <button
         className="shell-panel-toggle shell-panel-toggle-right"
         type="button"
         aria-label={runtimeOpen ? "收起右侧面板" : "展开工作过程"}
@@ -3297,7 +3354,7 @@ function App() {
         }}
       >
         <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="2" /><path d="M13 4v12" /></svg>
-      </button>
+      </button>}
       <aside className="sidebar">
         <div className="brand-row">
           <div className="brand-mark"><img src="/tao.svg" alt="" /></div>
@@ -3306,7 +3363,11 @@ function App() {
 
         <button className="new-chat-button" type="button" onClick={() => void createConversation()}>
           <span aria-hidden="true">＋</span>
-          新建对话
+          新建会话
+        </button>
+        <button className="primary-nav-button" type="button" onClick={() => openRoom()}>
+          <RoomIcon />
+          新建聊天室
         </button>
 
         <button
@@ -3350,7 +3411,7 @@ function App() {
                   <path d="M2.8 5.8a1.5 1.5 0 0 1 1.5-1.5h4l1.6 1.8h6.3a1 1 0 0 1 1 1v7.6a1.5 1.5 0 0 1-1.5 1.5H4.3a1.5 1.5 0 0 1-1.5-1.5z" />
                 </svg>
                 <span>{group.label}</span>
-                {group.path && (
+                {group.path && group.canRename && (
                   <button
                     className="workspace-group-rename"
                     type="button"
@@ -3362,7 +3423,12 @@ function App() {
                   </button>
                 )}
               </div>
-              {group.conversations.map((conversation) => (
+              {group.conversations.map((conversation) => "members" in conversation ? (
+                <RoomHistoryItem key={conversation.id} room={conversation} active={mainView === "room" && roomState.id === conversation.id}
+                  onOpen={() => openRoom(conversation.id)} onRename={(title) => roomState.change(conversation.id, { kind: "rename", title })}
+                  onPin={() => void roomState.change(conversation.id, { kind: "pin", pinned: !conversation.pinned }).catch((e) => roomState.setError(String(e)))}
+                  onDelete={() => setRoomToDelete(conversation)} />
+              ) : (
             <div className="conversation-row" key={conversation.id}>
               <button
                 className={`conversation-item ${mainView === "chat" && conversation.id === activeId ? "active" : ""}`}
@@ -3370,7 +3436,7 @@ function App() {
                 onClick={() => void selectConversation(conversation)}
               >
                 <span className="conversation-title">
-                  <span>{conversation.title || "新对话"}</span>
+                  <span className="conversation-title-text">{conversation.title || "新对话"}</span>
                   {(generatingIds[conversation.id] || preparingIds[conversation.id]) && (
                     <span
                       className={`conversation-runtime-mark ${generatingIds[conversation.id] ? "generating" : "preparing"}`}
@@ -3454,7 +3520,7 @@ function App() {
       />
 
       <main className="chat-pane">
-        <header className="chat-header">
+        {mainView !== "room" && <header className="chat-header">
           <div className="chat-header-inner">
             <div className="header-leading">
               {mainView !== "chat" && (
@@ -3559,7 +3625,21 @@ function App() {
               )}
             </div>
           </div>
-        </header>
+        </header>}
+
+        {mainView === "room" && <>
+          {roomState.error && <div className="notice" role="alert">{roomState.error}</div>}
+          <Suspense fallback={<p className="notice" role="status">正在打开聊天室…</p>}><ChatRoomView key={roomState.id || "new-room"} room={roomState.room} codex={roomState.codex}
+            onRefreshCodex={roomState.checkCodex}
+            filesOpen={runtimeOpen && rightPanelView === "files"} onOpenFiles={() => openRightPanel("files")}
+            busy={roomState.room?.messages.some((m) => m.status === "pending") ?? false}
+            onCreate={roomState.create} onSend={roomState.send} onDiscuss={() => roomState.send("", [], undefined, [], true)}
+            onStop={roomState.stop} onAdd={(members, history) => roomState.change(roomState.id, { kind:"add", members, history })}
+            onRemove={(memberId) => roomState.change(roomState.id, { kind:"remove",memberId })}
+            onConfigure={(memberId, model) => roomState.change(roomState.id, { kind: "configure", memberId, ...model })}
+            onReuse={() => roomState.create([], "", roomState.id)} onWorkspace={roomState.workspace}
+            onRename={(title) => roomState.change(roomState.id, { kind:"rename",title })} /></Suspense>
+        </>}
 
         {mainView === "chat" && <>
         <CollaborationWorkspace key={activeId} conversationId={activeId} returnToMainToken={memberReturnToken} navigationTarget={memberNavigationTarget} />
@@ -3892,8 +3972,11 @@ function App() {
                             provider: event.currentTarget.value,
                           })}
                         >
+                          {!providerProfiles.some((p) => p.id === activeConversation.provider) && (
+                            <option disabled value={activeConversation.provider}>{activeConversation.provider}（当前会话，未配置）</option>
+                          )}
                           {providerProfiles.map((provider) => (
-                            <option key={provider.id} value={provider.id}>{provider.name}</option>
+                            <option key={provider.id} value={provider.id} disabled={!provider.models.length}>{provider.name}</option>
                           ))}
                         </select>
                       </label>
@@ -3907,7 +3990,7 @@ function App() {
                           })}
                         >
                           {activeConversation.model && !activeConversationModels.some((model) => model.id === activeConversation.model) && (
-                            <option value={activeConversation.model}>{activeConversation.model}</option>
+                            <option value={activeConversation.model} disabled>{activeConversation.model}（当前会话，未配置）</option>
                           )}
                           {activeConversationModels.map((model) => (
                             <option key={`${activeConversation.provider}/${model.id}`} value={model.id}>{model.name}</option>
@@ -3923,13 +4006,7 @@ function App() {
                             thinkingLevel: event.currentTarget.value as AppSettings["thinkingLevel"],
                           })}
                         >
-                          <option value="off">关闭思考</option>
-                          <option value="minimal">极简</option>
-                          <option value="low">低</option>
-                          <option value="medium">中</option>
-                          <option value="high">高</option>
-                          <option value="xhigh">极高</option>
-                          <option value="max">最大</option>
+                          {taoThinkingLevels.map((level) => <option key={level} value={level}>{thinkingLevelLabel(level)}</option>)}
                         </select>
                       </label>
                     </div>
@@ -4007,7 +4084,10 @@ function App() {
                   { label: "复制组合", onSelect: () => addAgentProfile(true) },
                   { label: "导出组合", onSelect: () => void exportAgentProfile() },
                   { label: "重新读取（放弃更改）", onSelect: () => void reloadAgentCatalog() },
-                  { label: "删除组合", danger: true, disabled: editedCatalog.profiles.length === 1 || selectedProfileId === editedCatalog.defaultProfileId, onSelect: deleteAgentProfile },
+                  { label: "删除组合", danger: true, disabled: editedCatalog.profiles.length === 1 || selectedProfileId === editedCatalog.defaultProfileId, onSelect: () => {
+                    setProfileDeleteError("");
+                    setProfileToDelete(editorProfile ?? null);
+                  } },
                 ]}><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="4" cy="10" r="1" /><circle cx="10" cy="10" r="1" /><circle cx="16" cy="10" r="1" /></svg></ProfileActionMenu>
               </header>
               <div className="workspace-content customization-content">
@@ -4025,12 +4105,16 @@ function App() {
                     <h3>新会话默认</h3>
                     <div className="profile-default-row"><div><strong>全局默认组合</strong><p>未设置项目默认时，新会话使用此组合。</p></div><button className="secondary-button compact-button" type="button" disabled={catalogDraft.defaultProfileId === selectedProfileId} onClick={() => setCatalogDraft((current) => ({ ...current, defaultProfileId: selectedProfileId }))}>{catalogDraft.defaultProfileId === selectedProfileId ? "✓ 已设为默认" : "设为默认"}</button></div>
                     <div className="two-column-settings">
-                      <label className="setting-field"><span>默认模型</span><select value={editorProfile?.defaultModel ? JSON.stringify([editorProfile.defaultModel.provider, editorProfile.defaultModel.model]) : ""} onChange={(event) => {
+                      <label className="setting-field"><span>默认模型</span><select value={defaultModelValue} onChange={(event) => {
                         const value = event.currentTarget.value;
                         if (!value) { updateAgentProfile({ defaultModel: null }); return; }
                         const [provider, model] = JSON.parse(value) as [string, string];
                         updateAgentProfile({ defaultModel: { provider, model, thinkingLevel: editorProfile?.defaultModel?.thinkingLevel ?? settings.thinkingLevel } });
-                      }}><option value="">继承全局模型设置</option>{editorProfile?.defaultModel && <option value={JSON.stringify([editorProfile.defaultModel.provider, editorProfile.defaultModel.model])}>{editorProfile.defaultModel.provider} / {editorProfile.defaultModel.model}（当前）</option>}{[...new Map([...models.map((model) => ({ provider: model.provider, id: model.id })), ...settings.providers.flatMap((provider) => provider.models.map((model) => ({ provider: provider.id, id: model.id })))].map((model) => [JSON.stringify([model.provider, model.id]), model])).entries()].map(([key, model]) => <option key={key} value={key}>{model.provider} / {model.id}</option>)}</select><small>仅用于新会话，已有会话保留当前模型。</small></label>
+                      }}>
+                        <option value="">继承全局模型设置</option>
+                        {missingDefaultModel && <option value={defaultModelValue} disabled>{configuredDefault.provider} / {configuredDefault.model}（原绑定，未配置）</option>}
+                        {defaultModelChoices.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+                      </select><small>{missingDefaultModel ? "原绑定的模型已不在配置中，可重新选择或继承全局设置。" : defaultModelChoices.length ? "用于新会话。" : "可在设置中添加 Provider 并保存模型。"}</small></label>
                       {editorProfile?.defaultModel && <label className="setting-field"><span>默认思考级别</span><select value={editorProfile.defaultModel.thinkingLevel} onChange={(event) => updateAgentProfile({ defaultModel: { ...editorProfile.defaultModel!, thinkingLevel: event.currentTarget.value as AppSettings["thinkingLevel"] } })}>{["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => <option key={level} value={level}>{level}</option>)}</select></label>}
                     </div>
                   </section>
@@ -4122,9 +4206,7 @@ function App() {
                     </div>
                    <div className="tool-option-grid">
                      {BUILTIN_TOOL_OPTIONS.map(([name, label]) => {
-                        const checked = runtimeDraft.toolMode === "default"
-                          ? DEFAULT_BUILTIN_TOOL_NAMES.includes(name)
-                          : runtimeDraft.enabledTools.includes(name);
+                        const checked = runtimeDraft.toolMode === "default" || runtimeDraft.enabledTools.includes(name);
                         return (
                           <label className={`tool-option ${checked ? "checked" : ""}`} key={name}>
                             <input
@@ -4426,7 +4508,7 @@ function App() {
             <div className="workspace-content">
               {notice.text && notice.conversationId === null && <div className="workspace-notice">{notice.text}</div>}
               {settingsSection === "help" ? <HelpGuide topic={helpTopic} onTopicChange={setHelpTopic} /> : settingsSection === "models" ? (
-                <div className="workspace-section form-section">
+                <div className="workspace-section form-section provider-settings-section">
                   <div className="workspace-heading">
                     <span className="eyebrow">模型</span>
                     <h2>模型与 Provider</h2>
@@ -4434,21 +4516,22 @@ function App() {
                   </div>
                   <div className="provider-manager-toolbar">
                     <div>
-                      <strong className="provider-list-title">Provider 配置</strong>
-                      <p className="provider-list-description">内置 Provider 和已保存的网关配置会分别显示在这里。</p>
+                      <strong className="provider-list-title">已配置的 Provider</strong>
                     </div>
-                    <button className="provider-add-button" type="button" onClick={addProvider}>
+                    <button className="provider-add-button" type="button" ref={providerAddButton} aria-expanded={addingProvider} aria-controls="provider-add-form"
+                      onClick={() => setAddingProvider(!addingProvider)}>
                       <span className="provider-add-icon" aria-hidden="true">+</span>
                       <span>新增 Provider</span>
                     </button>
                   </div>
+                  {addingProvider && <AddProviderForm templates={providerTemplates} configured={settingsProviderProfiles}
+                    onAdd={addProvider} onCancel={() => { setAddingProvider(false); providerAddButton.current?.focus(); }} />}
+                  {!settingsProviderProfiles.length && !addingProvider && <p className="provider-list-description">尚未配置 Provider。点击「新增 Provider」选择厂商或填写自定义服务。</p>}
                   <div className="provider-list">
                     {settingsProviderProfiles.map((provider) => {
-                      const isExpanded = provider.id === expandedProviderId;
-                      const isSaved = settings.providers.some((item) => item.id === provider.id);
-                      const isDefault = provider.id === settings.provider;
-                      const modelSelection = providerModelSelections[provider.id]
-                        ?? (isDefault ? settings.model : provider.models[0]?.id ?? "");
+                      const isExpanded = provider.id === expandedProviderId && providerDraft?.id === provider.id;
+                      const templateUrl = providerTemplateUrl(providerTemplates, provider);
+                      const isDefault = provider.id === settings.provider && provider.models.length > 0;
                       return (
                         <section className={`provider-card ${isExpanded ? "expanded" : ""}`} key={provider.id}>
                           <button
@@ -4462,58 +4545,25 @@ function App() {
                               <span>{provider.id}</span>
                             </span>
                             <span className="provider-card-meta">
-                              <span className={`provider-source ${isSaved ? "saved" : "builtin"}`}>{isSaved ? "已保存" : "内置"}</span>
-                              <span>{provider.models.length ? `${provider.models.length} 个模型` : "未获取模型"}</span>
+                              <span>{provider.models.length ? `${provider.models.length} 个模型` : "尚无模型"}</span>
                               {isDefault && <span className="provider-default-badge">新会话默认</span>}
                               <span className="provider-card-chevron" aria-hidden="true">{isExpanded ? "−" : "+"}</span>
                             </span>
                           </button>
-                          {isExpanded && (
+                          {isExpanded && providerDraft && (
                             <div className="provider-card-body">
-                              <div className="settings-card-inner two-column-settings">
-                                <label className="setting-field">
-                                  <span>Provider ID</span>
-                                  <input readOnly value={providerDraft.id} />
-                                  <small>ID 用于认证和会话引用，创建后保持不变。</small>
-                                </label>
-                                <label className="setting-field">
-                                  <span>显示名称</span>
-                                  <input value={providerDraft.name} onChange={(event) => updateProviderDraft({ name: event.currentTarget.value })} />
-                                </label>
-                                <label className="setting-field">
-                                  <span>Base URL</span>
-                                  <input
-                                    autoComplete="off"
-                                    placeholder="例如 https://example.com/v1"
-                                    type="url"
-                                    value={providerDraft.baseUrl}
-                                    onChange={(event) => {
-                                      updateProviderDraft({ baseUrl: event.currentTarget.value });
-                                      setConnectionStatus(null);
-                                    }}
-                                  />
-                                  <small>兼容 OpenAI 接口的网关地址；内置 Provider 可以留空。</small>
-                                </label>
-                                <label className="setting-field">
-                                  <span>API 协议</span>
-                                  <select value={providerDraft.api} onChange={(event) => updateProviderDraft({ api: event.currentTarget.value as AppSettings["api"] })}>
-                                    <option value="openai-completions">OpenAI Chat Completions</option>
-                                    <option value="openai-responses">OpenAI Responses</option>
-                                  </select>
-                                </label>
-                              </div>
+                              <ProviderFields profile={providerDraft} onChange={updateProviderDraft} defaultUrl={templateUrl} />
                               <label className="setting-field">
                                 <span>API key</span>
                                 <input
                                   autoComplete="off"
-                                  placeholder={providerAuthConfigured[providerDraft.id] ? "已保存，留空保持不变" : "输入 API key"}
+                                  placeholder={providerAuthConfigured[providerDraft.id] === true ? "已保存，留空保持不变" : "输入 API key"}
                                   type="password"
                                   value={apiKey}
                                   onChange={(event) => {
                                     const value = event.currentTarget.value;
-                                    setApiKey(value);
                                     setApiKeys((current) => ({ ...current, [providerDraft.id]: value }));
-                                    setConnectionStatus(null);
+                                    resetProviderTest();
                                   }}
                                 />
                                 <small>保存到 .tao/auth.json，界面不会重新显示明文。</small>
@@ -4521,47 +4571,25 @@ function App() {
                               <div className="connection-test-row">
                                 <button
                                   className="secondary-button"
-                                  disabled={!providerDraft.baseUrl.trim() || (!apiKey.trim() && !providerAuthConfigured[providerDraft.id]) || testingConnection}
+                                  disabled={!(providerDraft.baseUrl.trim() || templateUrl) || (!apiKey.trim() && providerAuthConfigured[providerDraft.id] !== true) || testingConnection}
                                   type="button"
                                   onClick={() => void testConnection()}
                                 >
                                   {testingConnection ? "正在连接…" : "测试连接并获取模型"}
                                 </button>
-                                {connectionStatus && <p className={`connection-result ${connectionStatus.ok ? "success" : "error"}`}>{connectionStatus.text}</p>}
+                                {connectionStatus && <p role="status" className={`connection-result ${connectionStatus.ok ? "success" : "error"}`}>{connectionStatus.text}</p>}
                               </div>
-                              <div className="provider-model-picker">
-                                <label className="setting-field">
-                                  <span>历史模型</span>
-                                  <select
-                                    disabled={providerDraft.models.length === 0}
-                                    value={modelSelection}
-                                    onChange={(event) => {
-                                      const modelId = event.currentTarget.value;
-                                      setProviderModelSelections((current) => ({ ...current, [providerDraft.id]: modelId }));
-                                      if (providerDraft.id === settings.provider) {
-                                        setSettings((current) => ({ ...current, model: modelId }));
-                                      }
-                                    }}
-                                  >
-                                    {providerDraft.models.length === 0
-                                      ? <option value="">尚未获取模型</option>
-                                      : providerDraft.models.map((model) => (
-                                        <option key={`${providerDraft.id}/${model.id}`} value={model.id}>{model.name} ({model.id})</option>
-                                      ))}
-                                  </select>
-                                  <small>这里显示该 Provider 最近一次获取到并保存的模型；底部会话栏可以切换当前会话模型。</small>
-                                </label>
-                                {!isDefault && providerDraft.models.length > 0 && (
-                                  <button className="secondary-button provider-default-button" type="button" onClick={() => setDefaultProvider(providerDraft.id, modelSelection)}>
-                                    设为新会话默认
-                                  </button>
-                                )}
-                              </div>
+                              {provider.models.length > 0 && <details className="provider-model-directory">
+                                <summary>查看模型目录</summary>
+                                <ul>{provider.models.map((model) => <li key={model.id}>
+                                  {model.name || model.id}{model.name && model.name !== model.id && <small>{model.id}</small>}
+                                </li>)}</ul>
+                              </details>}
                               {isDefault && <div className="provider-current-note">当前是新会话默认 Provider。</div>}
                               <div className="provider-card-actions">
                                 <button
                                   className="danger-button"
-                                  disabled={isDefault || !isSaved}
+                                  disabled={isDefault}
                                   type="button"
                                   onClick={() => removeProvider(provider.id)}
                                 >
@@ -4574,123 +4602,32 @@ function App() {
                       );
                     })}
                   </div>
-                  <div className="settings-card provider-manager-card legacy-provider-manager">
-                    <div className="provider-manager-toolbar">
-                      <label className="setting-field provider-picker">
-                        <span>当前 Provider</span>
-                        <select value={selectedSettingsProvider} onChange={(event) => selectSettingsProvider(event.currentTarget.value)}>
-                          {providerProfiles.map((provider) => (
-                            <option key={provider.id} value={provider.id}>{provider.name} · {provider.id}</option>
-                          ))}
-                        </select>
-                      </label>
-                      <div className="provider-manager-actions">
-                        <button className="secondary-button" type="button" onClick={addProvider}>新增 Provider</button>
-                        <button
-                          className="danger-button"
-                          disabled={selectedSettingsProvider === settings.provider || !settings.providers.some((provider) => provider.id === selectedSettingsProvider)}
-                          type="button"
-                          onClick={() => removeProvider(selectedSettingsProvider)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </div>
-                    <div className="settings-card-inner two-column-settings">
-                      <label className="setting-field">
-                        <span>Provider ID</span>
-                        <input readOnly value={providerDraft.id} />
-                        <small>ID 用于认证和会话引用，创建后保持不变。</small>
-                      </label>
-                      <label className="setting-field">
-                        <span>显示名称</span>
-                        <input value={providerDraft.name} onChange={(event) => updateProviderDraft({ name: event.currentTarget.value })} />
-                      </label>
-                      <label className="setting-field">
-                        <span>Base URL</span>
-                        <input
-                          autoComplete="off"
-                          placeholder="例如 https://example.com/v1"
-                          type="url"
-                          value={providerDraft.baseUrl}
-                          onChange={(event) => {
-                            updateProviderDraft({ baseUrl: event.currentTarget.value });
-                            setConnectionStatus(null);
-                          }}
-                        />
-                        <small>中转站或兼容 OpenAI 接口的网关地址；内置 Provider 可留空。</small>
-                      </label>
-                      <label className="setting-field">
-                        <span>API 协议</span>
-                        <select value={providerDraft.api} onChange={(event) => updateProviderDraft({ api: event.currentTarget.value as AppSettings["api"] })}>
-                          <option value="openai-completions">OpenAI Chat Completions</option>
-                          <option value="openai-responses">OpenAI Responses</option>
-                        </select>
-                      </label>
-                    </div>
-                    <label className="setting-field">
-                      <span>API key</span>
-                      <input
-                        autoComplete="off"
-                        placeholder={providerAuthConfigured[providerDraft.id] ? "已保存，留空保持不变" : "输入 API key"}
-                        type="password"
-                        value={apiKey}
-                        onChange={(event) => {
-                          const value = event.currentTarget.value;
-                          setApiKey(value);
-                          setApiKeys((current) => ({ ...current, [providerDraft.id]: value }));
-                          setConnectionStatus(null);
-                        }}
-                      />
-                      <small>保存到 .tao/auth.json，界面不会重新显示明文。</small>
-                    </label>
-                    <div className="connection-test-row">
-                      <button
-                        className="secondary-button"
-                        disabled={!providerDraft.baseUrl.trim() || (!apiKey.trim() && !providerAuthConfigured[providerDraft.id]) || testingConnection}
-                        type="button"
-                        onClick={() => void testConnection()}
-                      >
-                        {testingConnection ? "正在连接…" : "测试连接并获取模型"}
-                      </button>
-                      {connectionStatus && <p className={`connection-result ${connectionStatus.ok ? "success" : "error"}`}>{connectionStatus.text}</p>}
-                    </div>
-                    <div className="provider-model-summary">
-                      <div>
-                        <strong>可用模型</strong>
-                        <span>{providerDraft.models.length ? `${providerDraft.models.length} 个` : "尚未获取"}</span>
-                      </div>
-                      {providerDraft.models.length > 0 && (
-                        <p>{providerDraft.models.map((model) => model.name || model.id).join(" · ")}</p>
-                      )}
-                    </div>
-                  </div>
                   <div className="settings-card two-column-settings">
                     <label className="setting-field">
                       <span>新会话默认 Provider</span>
-                      <select value={settings.provider} onChange={(event) => setDefaultProvider(event.currentTarget.value)}>
-                        {providerProfiles.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {provider.id}</option>)}
+                      <select value={defaultProviderModels.length ? settings.provider : ""} disabled={!settingsProviderProfiles.some((provider) => provider.models.length)} onChange={(event) => setDefaultProvider(event.currentTarget.value)}>
+                        {!defaultProviderModels.length && <option value="">尚无默认 Provider</option>}
+                        {settingsProviderProfiles.map((provider) => <option key={provider.id} value={provider.id} disabled={!provider.models.length}>{provider.name} · {provider.id}</option>)}
                       </select>
                       <small>只影响新建会话，已有会话保留自己的 Provider 和模型。</small>
                     </label>
                     <label className="setting-field">
                       <span>新会话默认模型</span>
                       <select
-                        value={settings.model}
+                        disabled={!defaultProviderModels.length} value={defaultProviderModels.length ? settings.model : ""}
                         onChange={(event) => {
                           const modelId = event.currentTarget.value;
                           setSettings((current) => ({ ...current, model: modelId }));
-                          setProviderModelSelections((current) => ({ ...current, [settings.provider]: modelId }));
                         }}
                       >
-                        {!defaultProviderModels.some((model) => model.id === settings.model) && <option value={settings.model}>{settings.model}</option>}
+                        {!defaultProviderModels.length && <option value="">尚无模型</option>}
                         {defaultProviderModels.map((model) => <option key={`${settings.provider}/${model.id}`} value={model.id}>{model.name} ({model.id})</option>)}
                       </select>
-                      <small>模型列表来自内置目录或当前 Provider 最近一次获取的远程列表。</small>
+                      <small>可选模型来自上方选定的 Provider 配置。</small>
                     </label>
                     <label className="setting-field"><span>默认思考模式</span><select value={settings.thinkingLevel} onChange={(event) => setSettings({ ...settings, thinkingLevel: event.currentTarget.value as AppSettings["thinkingLevel"] })}><option value="off">关闭</option><option value="minimal">极简</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option><option value="max">最大</option></select></label>
                   </div>
-                  <div className="workspace-actions"><span>配置保存在 %USERPROFILE%\.tao</span><button className="primary-button" disabled={anyConversationGenerating || anyConversationPreparing} type="button" onClick={() => void saveModelSettings()}>保存设置</button></div>
+                  <div className="workspace-actions"><span>配置保存在 %USERPROFILE%\.tao</span><button className="primary-button" disabled={anyConversationGenerating || anyConversationPreparing || addingProvider || testingConnection} type="button" onClick={() => void saveModelSettings()}>保存设置</button></div>
                 </div>
               ) : settingsSection === "appearance" ? (
                 <div className="workspace-section form-section">
@@ -4851,11 +4788,11 @@ function App() {
             onPointerDown={(event) => beginResize("runtime", event)}
           />
         )}
-        <aside className={`runtime-drawer ${rightPanelView === "files" ? "files-view" : ""}`} aria-label="右侧面板">
+        <aside className={`runtime-drawer ${rightPanelView === "files" ? "files-view" : ""} ${mainView === "room" ? "room-files-drawer" : ""}`} aria-label="右侧面板">
           <div className="runtime-drawer-header">
             <div>
               <h2>{rightPanelView === "files" ? "文件" : rightPanelView === "context" ? "上下文" : mainView === "chat" ? "运行信息" : mainView === "customization" ? "配置检查器" : "设置摘要"}</h2>
-              <p>{rightPanelView === "files" ? (activeConversation?.workspacePath || workspaceListing?.rootPath || "默认工作区") : mainView === "chat" ? (activeConversation?.title || "当前会话") : pageTitle}</p>
+              <p>{rightPanelView === "files" ? (previewWorkspacePath === null ? "未关联工作区" : previewWorkspacePath || workspaceListing?.rootPath || "默认工作区") : mainView === "chat" ? (activeConversation?.title || "当前会话") : pageTitle}</p>
             </div>
             <div className="runtime-header-actions">
               {rightPanelView === "files" && (
@@ -4870,21 +4807,30 @@ function App() {
               )}
             </div>
           </div>
-          <div className={`right-panel-tabs ${mainView === "chat" ? "has-context" : ""}`} role="tablist" aria-label="右侧面板">
+          {mainView !== "room" && <div className={`right-panel-tabs ${mainView === "chat" ? "has-context" : ""}`} role="tablist" aria-label="右侧面板">
             <button className={rightPanelView === "runtime" ? "active" : ""} type="button" role="tab" aria-selected={rightPanelView === "runtime"} onClick={() => { setRightPanelView("runtime"); setFilesExpanded(false); }}>工作过程</button>
             <button className={rightPanelView === "files" ? "active" : ""} type="button" role="tab" aria-selected={rightPanelView === "files"} onClick={() => setRightPanelView("files")}>文件</button>
             {mainView === "chat" && <button className={rightPanelView === "context" ? "active" : ""} type="button" role="tab" aria-selected={rightPanelView === "context"} onClick={() => { setRightPanelView("context"); setFilesExpanded(false); }}>上下文</button>}
-          </div>
-          {rightPanelView === "context" && mainView === "chat" ? <ContextPanel key={activeId} conversationId={activeId} generating={activeConversationGenerating} updateToken={contextUpdates[activeId]?.revision ?? 0} warning={contextUpdates[activeId]?.warning ?? ""} /> : rightPanelView === "files" ? (
-            <div className="files-panel">
+          </div>}
+          {mainView === "room" && previewWorkspacePath === null ? <div className="file-empty-state">
+            <strong>关联工作区后即可浏览文件</strong>
+            <button className="secondary-button" type="button" onClick={() => void roomState.workspace(false).catch((error) => roomState.setError(String(error)))}>选择工作区</button>
+          </div> : rightPanelView === "context" && mainView === "chat" ? <ContextPanel key={activeId} conversationId={activeId} generating={activeConversationGenerating} updateToken={contextUpdates[activeId]?.revision ?? 0} warning={contextUpdates[activeId]?.warning ?? ""} /> : rightPanelView === "files" ? (
+            <div className={`files-panel ${workspaceFile || workspaceFileLoading || workspaceFileError ? "showing-file" : ""}`}>
               <section className="file-preview-pane" aria-label="文件预览">
                 <div className="file-preview-toolbar">
                   <div className="file-preview-title">
                     <strong>{workspaceFile ? workspaceFile.path : "文件预览"}</strong>
-                    <span>{workspacePreviewMode === "diff" ? "Diff" : workspaceFile ? formatFileSize(workspaceFile.size) : "选择右侧文件或改动"}</span>
+                    <span>{workspacePreviewMode === "diff" ? "Diff" : workspaceFile ? formatFileSize(workspaceFile.size) : "选择文件或改动"}</span>
                   </div>
                   <div className="file-preview-actions">
-                    {workspacePreviewMode === "file" && workspaceFile && (
+                    <button type="button" className="file-back-to-directory" onClick={() => {
+                      previewRequest.current++;
+                      setWorkspaceFile(null);
+                      setWorkspaceFileLoading(false);
+                      setWorkspaceFileError("");
+                    }}>返回目录</button>
+                    {workspacePreviewMode === "file" && workspaceFile && isMarkdownPath(workspaceFile.path) && (
                       <div className="preview-mode-toggle" role="tablist" aria-label="Markdown 显示模式">
                         <button
                           className={workspaceMarkdownViewMode === "preview" ? "active" : ""}
@@ -4906,7 +4852,10 @@ function App() {
                         </button>
                       </div>
                     )}
-                    <button type="button" onClick={() => void loadWorkspaceDirectory(workspaceListing?.relativePath ?? "")}>刷新</button>
+                    <button type="button" onClick={() => {
+                      void loadWorkspaceDirectory();
+                      if (workspaceFile) void openWorkspaceFile(workspaceFile.path, workspacePreviewMode);
+                    }}>刷新</button>
                   </div>
                 </div>
                 <div className="file-preview-content">
@@ -4917,7 +4866,14 @@ function App() {
                   ) : workspaceFile ? (
                     workspacePreviewMode === "diff" ? (
                       <WorkspaceDiffPreview content={workspaceFile.content} filePath={workspaceFile.path} />
-                    ) : workspaceMarkdownViewMode === "source" ? (
+                    ) : workspaceFile.language === "image" ? (
+                      <img className="workspace-image-preview" src={workspaceFile.content} alt={workspaceFile.path}
+                        onError={() => setWorkspaceFileError("无法解码此图片，请检查文件格式。")} />
+                    ) : workspaceFile.language === "document" ? (
+                      <div className="workspace-document-preview">{workspaceFile.note && <p>{workspaceFile.note}</p>}
+                        <pre>{workspaceFile.content}</pre>
+                      </div>
+                    ) : !isMarkdownPath(workspaceFile.path) || workspaceMarkdownViewMode === "source" ? (
                       <pre className="markdown-source-preview"><code>{workspaceFile.content}</code></pre>
                     ) : (
                       <MarkdownContent variant="workspace"
@@ -4929,8 +4885,8 @@ function App() {
                     )
                   ) : (
                     <div className="file-empty-state">
-                      <strong>选择一个 Markdown 文件</strong>
-                      <span>当前第一阶段支持 Markdown/MDX 只读预览，以及 Git 文本 Diff。</span>
+                      <strong>选择要预览的文件</strong>
+                      <span>支持文本、代码、图片、PDF 与 Word 正文，以及 Git 差异。</span>
                     </div>
                   )}
                 </div>
@@ -4987,8 +4943,7 @@ function App() {
                             type="button"
                             key={entry.relativePath || entry.name}
                             onClick={() => entry.kind === "directory" ? void loadWorkspaceDirectory(entry.relativePath) : void openWorkspaceFile(entry.relativePath, "file")}
-                            disabled={entry.kind === "file" && !isMarkdownPath(entry.relativePath)}
-                            title={entry.kind === "file" && !isMarkdownPath(entry.relativePath) ? "当前阶段只支持 Markdown/MDX 预览" : entry.relativePath}
+                            title={entry.relativePath}
                           >
                             <span className="file-tree-icon" aria-hidden="true">{entry.kind === "directory" ? "▸" : ""}</span>
                             <span className="file-tree-name">{entry.name}</span>
@@ -5140,6 +5095,24 @@ function App() {
         </>
       )}
 
+      {profileToDelete && <DeleteProfileDialog name={profileToDelete.name || "未命名组合"}
+        saved={agentCatalog.profiles.some((profile) => profile.id === profileToDelete.id)}
+        busy={catalogSaving} error={profileDeleteError} onCancel={() => setProfileToDelete(null)} onConfirm={() => void deleteAgentProfile()} />}
+      {roomToDelete && (
+        <div className="delete-confirm-backdrop">
+          <section className="delete-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="delete-room-title">
+            <h2 id="delete-room-title">删除聊天室</h2>
+            <p>删除「{roomToDelete.title}」以及这个题目的所有发言？此操作无法撤销。</p>
+            <div className="delete-confirm-actions">
+              <button type="button" className="secondary-button" autoFocus onClick={() => setRoomToDelete(null)}>取消</button>
+              <button type="button" className="danger-button" onClick={() => {
+                void roomState.remove(roomToDelete.id).then(() => setRoomToDelete(null))
+                  .catch((e) => { setRoomToDelete(null); roomState.setError(String(e)); });
+              }}>删除</button>
+            </div>
+          </section>
+        </div>
+      )}
       {deleteTarget && (
         <div
           className="delete-confirm-backdrop"

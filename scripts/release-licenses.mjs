@@ -12,6 +12,7 @@ export const releaseLicensePaths = Object.freeze([
   "runtime/node_modules/pdfjs-dist/LICENSE",
   "runtime/node_modules/fflate/LICENSE",
   "runtime/licenses/saxes-LICENSE",
+  "runtime/licenses/base64-LICENSE-MIT",
   "runtime/node_modules/xmlchars/LICENSE",
   "runtime/node_modules/@napi-rs/canvas/LICENSE",
 ]);

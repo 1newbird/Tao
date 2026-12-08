@@ -20,6 +20,10 @@ export function useFollowScroll(key: string, enabled: boolean, memory?: Map<stri
     setFollowing(value);
     save();
   }, [save]);
+  const pauseFollowing = useCallback(() => {
+    current.current.expectedTop = null;
+    updateFollowing(false);
+  }, [updateFollowing]);
   const scrollToLatest = useCallback(() => {
     const element = viewportRef.current;
     updateFollowing(true);
@@ -103,5 +107,5 @@ export function useFollowScroll(key: string, enabled: boolean, memory?: Map<stri
       updateFollowing(false);
     }
   }, [updateFollowing]);
-  return { viewportRef, following, scrollToLatest, onScroll, onWheelCapture, onPointerDownCapture, onKeyDownCapture };
+  return { viewportRef, following, scrollToLatest, pauseFollowing, onScroll, onWheelCapture, onPointerDownCapture, onKeyDownCapture };
 }

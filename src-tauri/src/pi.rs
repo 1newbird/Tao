@@ -7,7 +7,7 @@ use crate::models::{
 use crate::runtime::TaoRuntimeManager;
 use crate::storage;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -92,64 +92,107 @@ pub async fn test_connection(
         submitted_api_key
     };
 
+    let api = request.api.as_deref().unwrap_or("openai-completions");
+    if !storage::valid_api(api) { return Err("API 协议无效".into()); }
+    test_model_list(provider_id, provider_name, base_url, api, api_key).await
+}
+
+async fn test_model_list(provider_id: &str, provider_name: &str, base_url: String, api: &str, api_key: &str) -> Result<ConnectionTestResult, String> {
     let endpoint = if base_url.ends_with("/models") {
         base_url
+    } else if api == "anthropic-messages" {
+        format!("{base_url}/v1/models")
     } else {
         format!("{base_url}/models")
     };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| format!("无法创建连接测试客户端：{error}"))?;
     let started = Instant::now();
-    let response = client
-        .get(&endpoint)
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .map_err(|error| format!("无法连接模型接口：{error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("无法读取模型接口响应：{error}"))?;
-    if !status.is_success() {
-        let detail: String = body.chars().take(500).collect();
-        return Err(format!(
-            "连接失败（HTTP {}）：{}",
-            status.as_u16(),
-            if detail.trim().is_empty() {
-                "接口未返回错误详情"
-            } else {
-                detail.trim()
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let request = model_list_request(&client, &endpoint, api, api_key, cursor.as_deref())?;
+        let response = request.send().await.map_err(|error| format!("无法连接模型接口：{error}"))?;
+        let status = response.status();
+        let body = response.text().await.map_err(|error| format!("无法读取模型接口响应：{error}"))?;
+        if !status.is_success() {
+            let detail = body.replace(api_key, "[已隐藏]");
+            let detail: String = detail.chars().take(500).collect();
+            return Err(format!("连接失败（HTTP {}）：{}", status.as_u16(),
+                if detail.trim().is_empty() { "接口未返回错误详情" } else { detail.trim() }));
+        }
+        let payload: Value = serde_json::from_str(&body)
+            .map_err(|error| format!("连接成功，但模型列表不是有效 JSON：{error}"))?;
+        let candidates = payload.get("data").and_then(Value::as_array)
+            .or_else(|| payload.get("models").and_then(Value::as_array))
+            .or_else(|| payload.as_array())
+            .ok_or("连接成功，但响应中没有模型数组（data 或 models）")?;
+        models.extend(candidates.iter().filter_map(|model| parse_listed_model(model, api)));
+        cursor = match api {
+            "google-generative-ai" => payload["nextPageToken"].as_str(),
+            "anthropic-messages" if payload["has_more"].as_bool() == Some(true) => {
+                Some(payload["last_id"].as_str().ok_or("模型列表缺少下一页游标")?)
             }
-        ));
+            _ => None,
+        }.filter(|value| !value.is_empty()).map(str::to_owned);
+        let Some(next) = cursor.as_ref() else { break };
+        if !seen.insert(next.clone()) || seen.len() > 100 {
+            return Err("模型列表返回的分页信息无效".into());
+        }
     }
 
-    let payload: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("连接成功，但模型列表不是有效 JSON：{error}"))?;
-    let candidates = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| payload.get("models").and_then(Value::as_array))
-        .or_else(|| payload.as_array())
-        .ok_or_else(|| "连接成功，但响应中没有模型数组（data 或 models）".to_string())?;
-    let mut models = candidates
-        .iter()
-        .filter_map(parse_provider_model)
-        .collect::<Vec<_>>();
     models.sort_by(|left, right| left.id.cmp(&right.id));
     models.dedup_by(|left, right| left.id == right.id);
-    if models.is_empty() {
-        return Err("连接成功，但接口没有返回可用模型".to_string());
-    }
-
     Ok(ConnectionTestResult {
         provider_id: provider_id.to_string(),
         provider_name: provider_name.to_string(),
         endpoint,
         latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         models,
+    })
+}
+
+fn model_list_request(client: &reqwest::Client, endpoint: &str, api: &str, key: &str, cursor: Option<&str>) -> Result<reqwest::RequestBuilder, String> {
+    let mut url = reqwest::Url::parse(endpoint).map_err(|error| format!("模型列表地址无效：{error}"))?;
+    Ok(match api {
+        "anthropic-messages" => {
+            url.query_pairs_mut().append_pair("limit", "1000");
+            if let Some(token) = cursor { url.query_pairs_mut().append_pair("after_id", token); }
+            client.get(url).header("x-api-key", key).header("anthropic-version", "2023-06-01")
+        }
+        "google-generative-ai" => {
+            url.query_pairs_mut().append_pair("pageSize", "1000");
+            if let Some(token) = cursor { url.query_pairs_mut().append_pair("pageToken", token); }
+            client.get(url).header("x-goog-api-key", key)
+        }
+        _ => client.get(url).bearer_auth(key),
+    })
+}
+
+fn parse_listed_model(value: &Value, api: &str) -> Option<ProviderModel> {
+    if api != "google-generative-ai" {
+        let mut model = parse_provider_model(value)?;
+        if let Some(display) = value["display_name"].as_str().filter(|s| !s.is_empty()) {
+            model.name = display.into();
+        }
+        return Some(model);
+    }
+    if value["supportedGenerationMethods"].as_array()
+        .is_some_and(|items| !items.iter().any(|item| item.as_str() == Some("generateContent"))) {
+        return None;
+    }
+    let id = value["name"].as_str()?.strip_prefix("models/")?;
+    if id.is_empty() { return None; }
+    Some(ProviderModel {
+        id: id.into(), name: value["displayName"].as_str().unwrap_or(id).into(),
+        reasoning: value["thinking"].as_bool().unwrap_or(false),
+        reasoning_declared: value["thinking"].is_boolean(),
+        context_window: value["inputTokenLimit"].as_u64(),
+        max_tokens: value["outputTokenLimit"].as_u64(),
     })
 }
 
@@ -170,10 +213,8 @@ fn parse_provider_model(value: &Value) -> Option<ProviderModel> {
     Some(ProviderModel {
         id: id.to_string(),
         name: name.to_string(),
-        reasoning: value
-            .get("reasoning")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        reasoning: value["reasoning"].as_bool().unwrap_or(false),
+        reasoning_declared: value["reasoning"].is_boolean(),
         context_window: value
             .get("contextWindow")
             .or_else(|| value.get("context_window"))
@@ -185,8 +226,10 @@ fn parse_provider_model(value: &Value) -> Option<ProviderModel> {
     })
 }
 
-pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
-    let data_dir = resolve_pi_root(app)?.join("packages/ai/src/providers/data");
+type ModelCatalog = BTreeMap<(String, String), ModelInfo>;
+
+fn builtin_models(pi_root: &Path) -> Result<ModelCatalog, String> {
+    let data_dir = pi_root.join("packages/ai/src/providers/data");
     let mut models = BTreeMap::new();
 
     for entry in fs::read_dir(&data_dir).map_err(|error| format!("无法读取 Pi 模型数据：{error}"))? {
@@ -226,51 +269,82 @@ pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
                         .and_then(Value::as_str)
                         .unwrap_or(api)
                         .to_string(),
+                    base_url: model.get("baseUrl").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    built_in: true,
                     context_window: model.get("contextWindow").and_then(Value::as_u64),
                     max_tokens: model.get("maxTokens").and_then(Value::as_u64),
                 };
-                models.insert(format!("{provider}/{id}"), info);
+                models.insert((provider.to_owned(), id.to_owned()), info);
             }
         }
     }
 
-    let custom_path = storage::app_data_root(app)?.join("models.json");
-    if custom_path.is_file() {
-        let content = fs::read_to_string(&custom_path)
-            .map_err(|error| format!("无法读取 Tao 自定义模型配置：{error}"))?;
-        let root: Value = serde_json::from_str(&content)
-            .map_err(|error| format!("Tao 自定义模型配置格式错误：{error}"))?;
-        if let Some(providers) = root.get("providers").and_then(Value::as_object) {
-            for (provider, profile) in providers {
-                let Some(profile_models) = profile.get("models").and_then(Value::as_array) else {
-                    continue;
-                };
-                let api = profile
-                    .get("api")
-                    .and_then(Value::as_str)
-                    .unwrap_or("openai-completions");
-                for model in profile_models {
-                    let Some(provider_model) = parse_provider_model(model) else {
-                        continue;
-                    };
-                    models.insert(
-                        format!("{provider}/{}", provider_model.id),
-                        ModelInfo {
-                            provider: provider.clone(),
-                            id: provider_model.id,
-                            name: provider_model.name,
-                            reasoning: provider_model.reasoning,
-                            api: api.to_string(),
-                            context_window: provider_model.context_window,
-                            max_tokens: provider_model.max_tokens,
-                        },
-                    );
-                }
-            }
+    Ok(models)
+}
+
+fn template_models(models: ModelCatalog) -> Vec<ModelInfo> {
+    models.into_values().filter(|m| {
+        storage::valid_api(&m.api) && m.provider != "github-copilot"
+            && !m.base_url.contains(['{','}']) && validate_base_url(&m.base_url).is_ok()
+    }).collect()
+}
+
+pub fn list_provider_templates(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+    Ok(template_models(builtin_models(&resolve_pi_root(app)?)?))
+}
+
+pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+    let settings = storage::load_settings(app)?;
+    if settings.providers.iter().all(|profile| profile.models.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let catalog = builtin_models(&resolve_pi_root(app)?)?;
+    Ok(saved_models(&settings.providers, &catalog))
+}
+
+fn saved_native_model<'a>(catalog: &'a ModelCatalog, profile: &crate::models::ProviderProfile, model: &ProviderModel) -> Option<&'a ModelInfo> {
+    catalog.get(&(profile.id.clone(), model.id.clone())).filter(|native| {
+        profile.base_url.is_empty() || (native.api == profile.api && native.base_url.trim_end_matches('/') == profile.base_url)
+    })
+}
+
+pub(crate) fn room_manual_reasoning_models(app: &AppHandle, settings: &AppSettings) -> Result<BTreeMap<String, Vec<String>>, String> {
+    if settings.providers.iter().all(|p| p.models.is_empty()) { return Ok(BTreeMap::new()); }
+    let catalog = builtin_models(&resolve_pi_root(app)?)?;
+    Ok(manual_reasoning_models(&settings.providers, &catalog))
+}
+
+fn manual_reasoning_models(profiles: &[crate::models::ProviderProfile], catalog: &ModelCatalog) -> BTreeMap<String, Vec<String>> {
+    let mut result = BTreeMap::new();
+    for profile in profiles {
+        if !matches!(profile.api.as_str(), "openai-completions" | "openai-responses") { continue; }
+        let ids: Vec<_> = profile.models.iter().filter(|model| !model.reasoning && !model.reasoning_declared
+            && saved_native_model(catalog, profile, model).is_none()).map(|model| model.id.clone()).collect();
+        if !ids.is_empty() { result.insert(profile.id.clone(), ids); }
+    }
+    result
+}
+
+fn saved_models(profiles: &[crate::models::ProviderProfile], catalog: &ModelCatalog) -> Vec<ModelInfo> {
+    let mut saved = Vec::new();
+    for profile in profiles {
+        for model in &profile.models {
+            // Native metadata can enrich an existing entry, never add a model to a provider's saved list.
+            let native = saved_native_model(catalog, profile, model);
+            saved.push(ModelInfo {
+                provider: profile.id.clone(),
+                id: model.id.clone(),
+                name: model.name.clone(),
+                api: native.map_or(&profile.api, |m| &m.api).clone(),
+                base_url: native.map_or(&profile.base_url, |m| &m.base_url).clone(),
+                built_in: native.is_some(),
+                reasoning: native.map_or(model.reasoning, |m| m.reasoning),
+                context_window: model.context_window.or_else(|| native.and_then(|m| m.context_window)),
+                max_tokens: model.max_tokens.or_else(|| native.and_then(|m| m.max_tokens)),
+            });
         }
     }
-
-    Ok(models.into_values().collect())
+    saved
 }
 
 pub fn save_global_model_configuration(
@@ -279,7 +353,12 @@ pub fn save_global_model_configuration(
     api_keys: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     let agent_dir = storage::app_data_root(app)?;
-    write_model_config(&agent_dir, &settings.providers)?;
+    let catalog = if settings.providers.iter().any(|p| !p.base_url.is_empty()) {
+        builtin_models(&resolve_pi_root(app)?)?
+    } else {
+        ModelCatalog::new()
+    };
+    write_model_config(&agent_dir, &settings.providers, &catalog)?;
     for (provider, api_key) in api_keys {
         if !api_key.trim().is_empty() {
             storage::save_api_key(app, provider, api_key)?;
@@ -1034,7 +1113,7 @@ fn resolve_pi_root(app: &AppHandle) -> Result<PathBuf, String> {
     Err("找不到 Tao 内核资源（vendor/pi）".to_string())
 }
 
-fn validate_base_url(value: &str) -> Result<String, String> {
+pub(crate) fn validate_base_url(value: &str) -> Result<String, String> {
     let value = value.trim().trim_end_matches('/');
     if value.is_empty() {
         return Err("请填写 Base URL，例如 https://example.com/v1".to_string());
@@ -1049,6 +1128,7 @@ fn validate_base_url(value: &str) -> Result<String, String> {
 fn write_model_config(
     agent_dir: &std::path::Path,
     providers: &[crate::models::ProviderProfile],
+    catalog: &ModelCatalog,
 ) -> Result<(), String> {
     let mut provider_configs = serde_json::Map::new();
     for provider in providers {
@@ -1057,12 +1137,19 @@ fn write_model_config(
             continue;
         }
         let base_url = validate_base_url(base_url)?;
-        if !matches!(provider.api.as_str(), "openai-completions" | "openai-responses") {
+        if !storage::valid_api(&provider.api) {
             return Err("API 协议无效".to_string());
         }
+        let native_route = |model: &ModelInfo| {
+            model.provider == provider.id && model.api == provider.api
+                && model.base_url.trim_end_matches('/') == base_url
+        };
+        let uses_native_route = catalog.values().any(native_route);
         let models = provider
             .models
             .iter()
+            // Pi's full native definition includes image input, thinking maps and compatibility flags.
+            .filter(|model| !catalog.get(&(provider.id.clone(), model.id.clone())).is_some_and(native_route))
             .map(|model| {
                 let mut definition = serde_json::json!({
                     "id": model.id,
@@ -1070,6 +1157,9 @@ fn write_model_config(
                     "reasoning": model.reasoning,
                     "input": ["text"],
                 });
+                if uses_native_route {
+                    definition["baseUrl"] = base_url.clone().into();
+                }
                 if let Some(context_window) = model.context_window {
                     definition["contextWindow"] = serde_json::json!(context_window);
                 }
@@ -1079,16 +1169,159 @@ fn write_model_config(
                 definition
             })
             .collect::<Vec<_>>();
-        provider_configs.insert(
-            provider.id.clone(),
-            serde_json::json!({
-                "name": provider.name,
-                "baseUrl": base_url,
-                "api": provider.api,
-                "models": models
-            }),
-        );
+        if uses_native_route && models.is_empty() { continue; }
+        let mut config = serde_json::json!({ "name": provider.name, "api": provider.api, "models": models });
+        if !uses_native_route { config["baseUrl"] = base_url.into(); }
+        provider_configs.insert(provider.id.clone(), config);
     }
     let config = serde_json::json!({ "providers": provider_configs });
     storage::write_json(&agent_dir.join("models.json"), &config, "自定义模型配置")
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use crate::models::ProviderProfile;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    fn serve_pages(pages: Vec<Value>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for page in pages {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                    headers.push_str(&line);
+                }
+                requests.push(headers.to_ascii_lowercase());
+                let body = page.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+            requests
+        });
+        (base, server)
+    }
+
+    #[test]
+    fn manual_reasoning_requires_unreported_capability_on_a_saved_compatible_route() {
+        let directory = vec![
+            parse_provider_model(&json!({"id":"unknown"})).unwrap(),
+            parse_provider_model(&json!({"id":"explicit-no","reasoning":false})).unwrap(),
+            parse_provider_model(&json!({"id":"explicit-yes","reasoning":true})).unwrap(),
+        ];
+        assert!(!directory[0].reasoning_declared);
+        assert!(directory[1].reasoning_declared && !directory[1].reasoning);
+        assert!(directory[2].reasoning_declared && directory[2].reasoning);
+        let mut profile = ProviderProfile { id:"gateway".into(), name:"Gateway".into(),
+            api:"openai-responses".into(), base_url:"https://example.test/v1".into(), models:directory };
+        profile.models.push(serde_json::from_value(json!({"id":"legacy","name":"Legacy","reasoning":false})).unwrap());
+        profile.models.push(serde_json::from_value(json!({"id":"legacy-yes","name":"Legacy yes","reasoning":true})).unwrap());
+        let mut settings = AppSettings::default();
+        settings.providers.push(profile);
+        let persisted = serde_json::to_vec(&settings).unwrap();
+        let mut restored: AppSettings = serde_json::from_slice(&persisted).unwrap();
+        let catalog = builtin_models(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/pi")).unwrap();
+        let result = manual_reasoning_models(&restored.providers, &catalog);
+        assert_eq!(result.get("gateway").unwrap(), &["unknown", "legacy"]);
+        restored.providers[0].api = "anthropic-messages".into();
+        assert!(manual_reasoning_models(&restored.providers, &catalog).is_empty());
+
+        let native = catalog.values().find(|m| !m.reasoning && m.api == "openai-completions").unwrap();
+        let mut same_id = ProviderProfile { id:native.provider.clone(), name:"Template".into(), api:native.api.clone(),
+            base_url:native.base_url.clone(), models:vec![parse_provider_model(&json!({"id":native.id})).unwrap()] };
+        assert!(manual_reasoning_models(std::slice::from_ref(&same_id), &catalog).is_empty());
+        same_id.base_url = "https://separate-gateway.test/v1".into();
+        assert_eq!(manual_reasoning_models(&[same_id], &catalog)[&native.provider], vec![native.id.clone()]);
+    }
+
+    #[test]
+    fn native_model_discovery_uses_protocol_auth_and_paginates() {
+        let (base, server) = serve_pages(vec![
+            json!({"data":[{"id":"one","display_name":"First"}],"has_more":true,"last_id":"one"}),
+            json!({"data":[{"id":"two","display_name":"Second"}],"has_more":false}),
+        ]);
+        let result = tauri::async_runtime::block_on(test_model_list("vendor", "Vendor", base, "anthropic-messages", "sample")).unwrap();
+        assert_eq!(result.models.len(), 2);
+        assert_eq!(result.models[1].name, "Second");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("get /v1/models?") && requests[1].contains("after_id=one"));
+        assert!(requests.iter().all(|r| r.contains("x-api-key: sample") && r.contains("anthropic-version: 2023-06-01") && !r.contains("authorization:")));
+
+        let (base, server) = serve_pages(vec![
+            json!({"models":[{"name":"models/embed","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"page 2"}),
+            json!({"models":[{"name":"models/gemini","displayName":"Gemini","supportedGenerationMethods":["generateContent"],
+                    "thinking":true,"inputTokenLimit":1024,"outputTokenLimit":128}]}),
+        ]);
+        let result = tauri::async_runtime::block_on(test_model_list("vendor", "Vendor", format!("{base}/v1beta"), "google-generative-ai", "sample")).unwrap();
+        let ids: Vec<_> = result.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini"]);
+        assert_eq!(result.models[0].max_tokens, Some(128));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("get /v1beta/models?") && requests[1].contains("pagetoken=page+2"));
+        assert!(requests.iter().all(|r| r.contains("x-goog-api-key: sample") && !r.contains("authorization:")));
+    }
+
+    #[test]
+    fn compatible_model_discovery_keeps_its_bearer_contract() {
+        let (base, server) = serve_pages(vec![json!({"data":[{"id":"chat-model"},{"id":"other"},{"id":"third"}]})]);
+        let result = tauri::async_runtime::block_on(test_model_list("custom", "Custom", format!("{base}/v1"), "openai-responses", "sample")).unwrap();
+        assert_eq!(result.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["chat-model","other","third"]);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("get /v1/models ") && requests[0].contains("authorization: bearer sample"));
+    }
+
+    #[test]
+    fn successfully_fetching_an_empty_directory_returns_an_empty_list() {
+        let (base, server) = serve_pages(vec![json!({"models":[]})]);
+        let result = tauri::async_runtime::block_on(test_model_list("custom", "Custom", base, "google-generative-ai", "sample")).unwrap();
+        assert!(result.models.is_empty());
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn native_defaults_survive_template_save_and_custom_routes_remain_separate() {
+        let pi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/pi");
+        let catalog = builtin_models(&pi).unwrap();
+        let native = catalog.values().find(|m| m.provider == "anthropic").unwrap();
+        assert!(native.built_in && native.api == "anthropic-messages");
+        let root = std::env::temp_dir().join(storage::new_id("tao-model-config-test"));
+        let model = ProviderModel { id:native.id.clone(),name:native.name.clone(),reasoning:false,reasoning_declared:false,context_window:None,max_tokens:None };
+        let mut profile = ProviderProfile { id:native.provider.clone(), name:"Anthropic".into(), api:native.api.clone(), base_url:native.base_url.clone(), models:vec![model] };
+        let read = || serde_json::from_slice::<Value>(&fs::read(root.join("models.json")).unwrap()).unwrap();
+        let visible = saved_models(std::slice::from_ref(&profile), &catalog);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, native.id);
+        assert!(visible[0].built_in);
+        assert!(saved_models(&[], &catalog).is_empty());
+        write_model_config(&root, std::slice::from_ref(&profile), &catalog).unwrap();
+        assert_eq!(read()["providers"], json!({}));
+        profile.models.push(ProviderModel { id:"custom-id".into(), ..profile.models[0].clone() });
+        write_model_config(&root, std::slice::from_ref(&profile), &catalog).unwrap();
+        let stored = read();
+        let saved = &stored["providers"]["anthropic"];
+        assert!(saved.get("baseUrl").is_none());
+        assert_eq!(saved["models"][0]["id"], "custom-id");
+        assert_eq!(saved["models"][0]["baseUrl"], native.base_url);
+        profile.base_url = "http://127.0.0.1:4500/gateway".into();
+        let visible = saved_models(std::slice::from_ref(&profile), &catalog);
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|m| !m.built_in && m.base_url == profile.base_url));
+        write_model_config(&root, std::slice::from_ref(&profile), &catalog).unwrap();
+        assert_eq!(read()["providers"]["anthropic"]["baseUrl"], profile.base_url);
+        assert_ne!(native.base_url, profile.base_url);
+        let templates = template_models(catalog);
+        assert!(templates.iter().any(|m| m.provider == "google" && m.api == "google-generative-ai"));
+        assert!(templates.iter().all(|m| m.built_in && !m.base_url.contains('{') && m.provider != "github-copilot" && storage::valid_api(&m.api)));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

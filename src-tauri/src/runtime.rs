@@ -223,6 +223,10 @@ impl TaoRuntimeManager {
                     }
                     Some("event") => {
                         if let Some(payload) = message.get("payload") {
+                            if payload["category"] == "room" && payload["event"] == "room_text" {
+                                crate::room_turns::handle_text(&output_app, payload);
+                                continue;
+                            }
                             if let Ok(event) = serde_json::from_value::<TaoRuntimeEvent>(payload.clone()) {
                                 let _ = output_app.emit("tao-runtime-event", event);
                             }

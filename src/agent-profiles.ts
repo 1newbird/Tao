@@ -56,16 +56,19 @@ export interface McpServerConfiguration {
 }
 
 export interface WebConfiguration {
+  defaultsVersion?: number;
   searchEnabled: boolean;
   fetchEnabled: boolean;
   apiKeyEnv: string;
-  provider?: "brave" | "searxng";
+  provider?: "mwmbl" | "brave" | "searxng";
   searxngUrl?: string;
   allowPrivateSearch?: boolean;
 }
 
+export const WEB_DEFAULTS_VERSION = 2;
+
 export function defaultWeb(): WebConfiguration {
-  return { searchEnabled: false, fetchEnabled: false, apiKeyEnv: "BRAVE_SEARCH_API_KEY", provider: "brave", searxngUrl: "", allowPrivateSearch: false };
+  return { defaultsVersion: WEB_DEFAULTS_VERSION, searchEnabled: false, fetchEnabled: true, apiKeyEnv: "BRAVE_SEARCH_API_KEY", provider: "mwmbl", searxngUrl: "", allowPrivateSearch: false };
 }
 
 export interface ExecutionConfiguration {
@@ -140,13 +143,30 @@ export interface AgentCatalog {
 }
 
 export function emptyConfiguration(): RuntimeConfiguration {
-  return { enabled: true, systemPromptMode: "append", systemPrompt: "", conversationPrompt: "", toolMode: "custom", enabledTools: [], skillsEnabled: false, extensionsEnabled: false, customTools: [], toolPermissions: {}, delegation: { ...defaultDelegation(), enabled: true } };
+  return { enabled: true, systemPromptMode: "append", systemPrompt: "", conversationPrompt: "", toolMode: "custom", enabledTools: [], skillsEnabled: false, extensionsEnabled: false, customTools: [],
+    web: defaultWeb(), toolPermissions: { web_fetch: { mode: "allow", pathScope: "any" } },
+    delegation: { ...defaultDelegation(), enabled: true } };
 }
 
 export function editorConfiguration(catalog: AgentCatalog, profileId: string): RuntimeConfiguration {
   const profile = catalog.profiles.find((item) => item.id === profileId);
   if (!profile) return emptyConfiguration();
   return structuredClone({ ...profile.configuration, customTools: catalog.tools.map((tool) => ({ ...tool, enabled: profile.customToolIds.includes(tool.id) })) });
+}
+
+export function catalogWithoutProfile(catalog: AgentCatalog, id: string): AgentCatalog {
+  if (catalog.profiles.length <= 1 || catalog.defaultProfileId === id) {
+    throw new Error("请先将其他组合设为全局默认并保存。");
+  }
+  const references = catalog.profiles.filter((profile) => profile.id !== id && profile.configuration.delegation?.allowedProfileIds.includes(id));
+  if (references.length) {
+    throw new Error(`请先解除「${references.map((profile) => profile.name).join("、")}」对子代理组合的引用并保存。`);
+  }
+  return {
+    ...catalog,
+    profiles: catalog.profiles.filter((profile) => profile.id !== id),
+    workspaceDefaults: catalog.workspaceDefaults.filter((entry) => entry.profileId !== id),
+  };
 }
 
 export function catalogWithEditor(catalog: AgentCatalog, id: string, editor: RuntimeConfiguration): AgentCatalog {

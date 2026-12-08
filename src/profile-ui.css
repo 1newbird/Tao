@@ -341,3 +341,4 @@
   .capability-page-heading { align-items: flex-start; flex-wrap: wrap; }
   .capability-page-heading h2 { font-size: 19px; }
 }
+.delete-profile-dialog::backdrop { background: rgba(27, 27, 25, .24); }

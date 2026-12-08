@@ -21,6 +21,8 @@ Tao 原创部分使用根目录 `LICENSE` 中的 PolyForm Noncommercial License 
 
 ## 其他依赖
 
+Tao 的 Rust 客户端使用 base64 0.22.1 编码图片附件。该组件提供 MIT 或 Apache-2.0 双重许可，本发行版采用 MIT 许可。原声明为 Copyright (c) 2015 Alice Maz，完整许可随安装包保存在 `runtime/licenses/base64-LICENSE-MIT`。[base64 0.22.1 源码与许可](https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT)
+
 本地文档读取依赖独立记录于 `src-tauri/runtime/package-lock.json`：PDF.js (`pdfjs-dist`，Apache-2.0)、fflate（MIT）、saxes（ISC）及 xmlchars（MIT）；PDF.js 的 Node 兼容依赖 @napi-rs/canvas（MIT）包含 Windows x64 Skia 原生组件。发布资源原样保留包内许可、字体许可及原生组件 SBOM。saxes 的 npm 包未带完整 LICENSE，固定 v6.0.0 上游原文件保存在 `src-tauri/runtime/licenses/saxes-LICENSE`，来源 <https://raw.githubusercontent.com/lddubeau/saxes/v6.0.0/LICENSE>。
 
 Tao 使用 Tauri、React、TypeScript 及其他 Rust/npm 依赖。具体版本记录在 `package-lock.json`、`src-tauri/Cargo.lock` 和 `vendor/pi/package-lock.json`；许可与版权以各依赖自身文件为准。
@@ -40,6 +42,7 @@ node/LICENSE
 runtime/node_modules/pdfjs-dist/LICENSE
 runtime/node_modules/fflate/LICENSE
 runtime/licenses/saxes-LICENSE
+runtime/licenses/base64-LICENSE-MIT
 runtime/node_modules/xmlchars/LICENSE
 runtime/node_modules/@napi-rs/canvas/LICENSE
 ```

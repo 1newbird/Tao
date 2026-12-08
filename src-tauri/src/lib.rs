@@ -8,6 +8,8 @@ mod collaboration;
 mod context;
 mod skills;
 mod prompt_runs;
+mod rooms;
+mod room_turns;
 
 use models::{
     AgentCatalog, AppSettings, AppState, AttachmentReference, ConnectionTestRequest, ConnectionTestResult,
@@ -35,14 +37,15 @@ fn choose_workspace_directory(app: AppHandle) -> Result<Option<String>, String> 
     Ok(selected.map(|path| path.to_string()))
 }
 
-#[tauri::command]
-fn choose_message_files(app: AppHandle) -> Result<Vec<AttachmentReference>, String> {
-    const EXTENSIONS: &[&str] = &[
+const MESSAGE_FILE_EXTENSIONS: &[&str] = &[
         "pdf", "docx", "txt", "md", "markdown", "mdx", "json", "jsonc", "yaml", "yml", "toml", "xml", "csv",
         "log", "env", "ini", "conf", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "css",
         "scss", "less", "html", "htm", "vue", "svelte", "py", "go", "java", "kt", "swift",
         "c", "h", "cc", "cpp", "hpp", "cs", "sql", "sh", "bash", "ps1", "cmd", "bat",
-    ];
+];
+
+#[tauri::command]
+fn choose_message_files(app: AppHandle) -> Result<Vec<AttachmentReference>, String> {
     const MAX_FILES: usize = 8;
     const MAX_SIZE: u64 = 20 * 1024 * 1024;
 
@@ -50,7 +53,7 @@ fn choose_message_files(app: AppHandle) -> Result<Vec<AttachmentReference>, Stri
         .dialog()
         .file()
         .set_title("选择 Tao 附件")
-        .add_filter("文档、文本与代码", EXTENSIONS)
+        .add_filter("文档、文本与代码", MESSAGE_FILE_EXTENSIONS)
         .blocking_pick_files()
         .unwrap_or_default();
     if selected.len() > MAX_FILES {
@@ -83,7 +86,7 @@ fn choose_message_files(app: AppHandle) -> Result<Vec<AttachmentReference>, Stri
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if !EXTENSIONS.iter().any(|item| *item == extension) {
+        if !MESSAGE_FILE_EXTENSIONS.contains(&extension.as_str()) {
             return Err(format!("暂不支持该附件类型：{}", path.display()));
         }
         let name = path
@@ -111,30 +114,33 @@ fn write_export_file(path: String, content: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_workspace(
+async fn list_workspace(
     app: AppHandle,
     workspace_path: String,
     relative_path: String,
 ) -> Result<WorkspaceListing, String> {
-    files::list_workspace(&app, &workspace_path, &relative_path)
+    tauri::async_runtime::spawn_blocking(move || files::list_workspace(&app, &workspace_path, &relative_path))
+        .await.map_err(|error| format!("读取目录失败：{error}"))?
 }
 
 #[tauri::command]
-fn read_workspace_file(
+async fn read_workspace_file(
     app: AppHandle,
     workspace_path: String,
     relative_path: String,
 ) -> Result<WorkspaceFile, String> {
-    files::read_workspace_file(&app, &workspace_path, &relative_path)
+    tauri::async_runtime::spawn_blocking(move || files::read_workspace_file(&app, &workspace_path, &relative_path))
+        .await.map_err(|error| format!("读取文件失败：{error}"))?
 }
 
 #[tauri::command]
-fn read_workspace_diff(
+async fn read_workspace_diff(
     app: AppHandle,
     workspace_path: String,
     relative_path: String,
 ) -> Result<WorkspaceFile, String> {
-    files::read_workspace_diff(&app, &workspace_path, &relative_path)
+    tauri::async_runtime::spawn_blocking(move || files::read_workspace_diff(&app, &workspace_path, &relative_path))
+        .await.map_err(|error| format!("读取差异失败：{error}"))?
 }
 
 #[tauri::command]
@@ -495,6 +501,11 @@ fn list_models(app: AppHandle) -> Result<Vec<ModelInfo>, String> {
 }
 
 #[tauri::command]
+fn list_provider_templates(app: AppHandle) -> Result<Vec<ModelInfo>, String> {
+    pi::list_provider_templates(&app)
+}
+
+#[tauri::command]
 async fn test_connection(
     app: AppHandle,
     request: ConnectionTestRequest,
@@ -603,6 +614,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(runtime::TaoRuntimeManager::default())
         .manage(prompt_runs::PromptRunManager::default())
+        .manage(rooms::RoomStore::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let _ = app.state::<prompt_runs::PromptRunManager>().initialize(&handle);
@@ -614,6 +626,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            rooms::list_rooms,
+            rooms::get_room_member_directory,
+            rooms::get_chat_room,
+            rooms::create_room,
+            rooms::modify_room,
+            rooms::delete_room,
+            room_turns::send_room_turn,
+            room_turns::stop_room_turn,
+            room_turns::room_codex_status,
             get_runtime_status,
             collaboration::get_collaboration,
             collaboration::control_collaboration,
@@ -655,6 +676,7 @@ pub fn run() {
             resolve_permission_request,
             prepare_session,
             list_models,
+            list_provider_templates,
             test_connection,
             send_message,
             retry_message,
@@ -668,6 +690,7 @@ pub fn run() {
             cancel_prompt_run,
             choose_workspace_directory,
             choose_message_files,
+            room_turns::choose_room_attachments,
             list_workspace,
             read_workspace_file,
             read_workspace_diff,

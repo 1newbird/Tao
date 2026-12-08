@@ -4,11 +4,39 @@ import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { extractDocument, documentReadDefinition, readDocumentBytes } from "../src-tauri/runtime/document-tools.mjs";
+import { extractDocument, documentReadDefinition, readDocumentBytes, roomAttachmentSnapshots } from "../src-tauri/runtime/document-tools.mjs";
 import { docxFixture, pdfFixture, unicodePdfFixture } from "./document-fixtures.mjs";
 const require = createRequire(new URL("../src-tauri/runtime/package.json", import.meta.url));
 const { zipSync, strToU8 } = require("fflate");
 const base = { name: "read", description: "Read files", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] }, execute: async () => ({ text: "plain text delegated" }) };
+
+test("room attachments snapshot selected text, PDF and DOCX without sharing paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tao-shared-files-"));
+  async function file(name, bytes) {
+    const path = join(root, name);
+    await writeFile(path, bytes);
+    return { name, path, extension: name.split(".").pop() };
+  }
+  try {
+    const txt = await file("brief.md", Buffer.from("\ufeff中文😀", "utf16le"));
+    const pdf = await file("notes.pdf", pdfFixture(["ONE","TWO","THREE","FOUR","FIVE","HIDDEN_SIXTH"]));
+    const docx = await file("report.docx", docxFixture());
+    const shared = await roomAttachmentSnapshots([txt, pdf, docx], 24000);
+    assert.equal(shared[0].text, "中文😀");
+    assert.match(shared[1].text, /FIVE/);
+    assert.doesNotMatch(shared[1].text, /HIDDEN_SIXTH/);
+    assert.match(shared[1].note, /1–5 页，共 6 页/);
+    assert.match(shared[2].text, /文档测试/);
+    assert(!JSON.stringify(shared).includes(root) && shared.every((f) => !("path" in f)));
+    const large = await file("large.txt", "😀".repeat(16000));
+    const capped = await roomAttachmentSnapshots([large], 24000);
+    assert.equal(Array.from(capped[0].text).length, 12000);
+    assert.match(capped[0].note, /仅分享前 12000/);
+    assert.equal((await roomAttachmentSnapshots([large, large], 12))[1].text, "😀".repeat(6));
+    await assert.rejects(roomAttachmentSnapshots([await file("scan.pdf", pdfFixture([""]))], 1000), /OCR/);
+    await assert.rejects(roomAttachmentSnapshots([await file("broken.txt", Buffer.from([255,255]))], 1000), /UTF-8/);
+  } finally { await rm(root, { recursive:true, force:true }); }
+});
 
 test("PDF page ranges, page markers, continuation and text-free pages", async () => {
   const bytes = pdfFixture(["Page ONE", "Page TWO", ""]);

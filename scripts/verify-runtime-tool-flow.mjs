@@ -11,13 +11,10 @@ import { taskBoardDecision } from "./task-board-fixture.mjs";
 import { windowsTeamDecision } from "./windows-team-fixture.mjs";
 import { pdfFixture, docxFixture } from "./document-fixtures.mjs";
 import { githubFixture, COMMIT as SKILL_COMMIT } from "./skill-install-fixture.mjs";
+import { piRoot, runtimeRoot, runtimeNode } from "./test-runtime-paths.mjs";
 
 const root = resolve(process.cwd());
-const resourceArgument = process.argv.indexOf("--resource-root");
-if (resourceArgument >= 0 && (!process.argv[resourceArgument + 1] || process.argv[resourceArgument + 1].startsWith("--"))) throw new Error("--resource-root 必须提供已提取的发布资源目录");
-const resourceRoot = resourceArgument >= 0 ? resolve(process.argv[resourceArgument + 1]) : null;
-const piRoot = resourceRoot ? join(resourceRoot, "pi") : join(root, "vendor", "pi");
-const runtimeScript = resourceRoot ? join(resourceRoot, "runtime", "tao-runtime.mjs") : join(root, "src-tauri", "runtime", "tao-runtime.mjs");
+const runtimeScript = join(runtimeRoot, "tao-runtime.mjs");
 const tempRoot = await mkdtemp(join(root, ".runtime-tool-flow-"));
 const taoHome = join(tempRoot, "tao-home");
 const workspaceA = join(tempRoot, "workspace-a");
@@ -355,7 +352,7 @@ async function writeFixture(baseUrl) {
 async function startRuntime() {
   const preflight = join(piRoot, "node_modules", "tsx", "dist", "preflight.cjs");
   const loader = pathToFileURL(join(piRoot, "node_modules", "tsx", "dist", "loader.mjs")).href;
-  const child = spawn(process.execPath, [
+  const child = spawn(runtimeNode, [
     "--require", preflight,
     "--import", loader,
     "--import", pathToFileURL(join(root, "scripts", "skill-install-network-fixture.mjs")).href,
@@ -970,8 +967,8 @@ try {
     && event.event === "runtime"
     && /超时|timeout/i.test(event.text ?? ""),
   ), "超时请求没有产生安全的 Runtime 错误状态。");
-  assert(initialToolSets.every((tools) => ["read", "bash", "edit", "write"].every((name) => tools.includes(name))), "Pi 默认工具没有完整传给模型。");
-  assert(initialToolSets.every((tools) => !tools.includes("ls")), "Runtime 意外注入了非默认的 ls 工具。");
+  const defaultBuiltins = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+  assert(initialToolSets.length > 0 && initialToolSets.every((tools) => defaultBuiltins.every((name) => tools.includes(name))), "Tao 默认工具没有完整传给模型。");
   assert(
     gatewayRequests.some((request) => request.hasToolResult && request.toolResultText.includes(workspaceB)),
     "目录会话的 bash 没有在自己的 workspacePath 中执行。",
@@ -991,7 +988,7 @@ try {
     stopRouted: true,
     piRetryStatusObserved: true,
     providerTimeoutErrorObserved: true,
-    piDefaultToolsObserved: ["read", "bash", "edit", "write"],
+    piDefaultToolsObserved: defaultBuiltins,
     toolResultKeptOutOfRuntimeEvents: true,
     profileSnapshotsIsolated: true,
     structuredProcessArguments: true,

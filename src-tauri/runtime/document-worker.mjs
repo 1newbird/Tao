@@ -79,7 +79,7 @@ async function pdf(bytes, startPage, pageCount) {
     if (startPage > document.numPages) throw new Error(`PDF 共 ${document.numPages} 页，startPage 超出范围`);
     const endPage = Math.min(document.numPages, startPage + pageCount - 1);
     const parts = [];
-    let length = 0;
+    let length = 0, hasText = false;
     for (let pageNumber = startPage; pageNumber <= endPage; pageNumber++) {
       const page = await document.getPage(pageNumber);
       const reader = page.streamTextContent().getReader();
@@ -96,9 +96,10 @@ async function pdf(bytes, startPage, pageCount) {
           }
         }
       } finally { await reader.cancel().catch(() => {}); page.cleanup(); }
+      if (text.trim()) hasText = true;
       parts.push(`[第 ${pageNumber} 页]\n${text.trim() || "[本页无可提取文字，可能为空白页或扫描图片；尚未执行 OCR]"}`);
     }
-    return { text: parts.join("\n\n"), totalPages: document.numPages, startPage, endPage,
+    return { text: parts.join("\n\n"), totalPages: document.numPages, startPage, endPage, hasText,
       nextPage: endPage < document.numPages ? endPage + 1 : null,
       note: "PDF 文字层提取；阅读顺序可能与视觉排版不同，不含图片解读或 OCR。" };
   } catch (error) {

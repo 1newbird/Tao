@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { pathToFileURL } from "node:url";
 import readline from "node:readline";
 import { applyToolPolicy, assertHttpTarget, canonicalTarget, resolveHeaderReferences } from "./policy.mjs";
-import { AgentCoordinator, CHILD_COORDINATION_TOOLS, COORDINATION_TOOLS, recoverInterruptedTeams, readTeamRecord, listTeamRuns, teamView, userCommandFingerprint } from "./multi-agent.mjs";
+import { AgentCoordinator, BUILTIN_TOOL_NAMES, CHILD_COORDINATION_TOOLS, COORDINATION_TOOLS, recoverInterruptedTeams, readTeamRecord, listTeamRuns, teamView, userCommandFingerprint } from "./multi-agent.mjs";
 import { COORDINATION_SNIPPETS, DOCS_TOOL_NAME, createDocumentationTool, customToolSnippet, resolveDelegation } from "./prompt-policy.mjs";
 import { promptConfiguration, contextTemplate, environmentContext, environmentPrompt, captureInitialContext, readContextSnapshot, redactContext } from "./context.mjs";
 import { createExecutor, sandboxStatus } from "./execution.mjs";
@@ -13,10 +13,12 @@ import { compactionSettings, compactionInstructions, compactionConfiguration } f
 import { configureWindowsSandbox, windowsSandboxStatus } from "./windows-sandbox.mjs";
 import { createWebTools, enabledWebTools, WEB_TOOL_NAMES, testWebSearch } from "./web-tools.mjs";
 import { createMcpTools, enabledMcpTools, MCP_TOOL_NAMES, listMcpTools } from "./mcp-tools.mjs";
-import { documentReadDefinition } from "./document-tools.mjs";
+import { documentReadDefinition, roomAttachmentSnapshots } from "./document-tools.mjs";
 import { skillCatalog, importSkill, selectedSkills } from "./skills.mjs";
 import { inspectWebCapabilities } from "./capability-status.mjs";
 import { prepareDockerImage } from "./docker-image.mjs";
+import { createRoomRuntime, nativeRoomReply } from "./room-runtime.mjs";
+import { roomCodexStatus, runRoomCodex } from "./room-codex.mjs";
 import { createSkillInstaller, createSkillInstallTools, enabledSkillInstallTools, SKILL_INSTALL_TOOLS } from "./skill-install.mjs";
 
 const startedAt = Date.now();
@@ -40,10 +42,22 @@ let shuttingDown = false;
 let sdk;
 let sharedModelRuntime;
 let validateToolArguments;
+let getSupportedThinkingLevels;
+let clampThinkingLevel;
 let buildSystemPrompt;
 let createAllToolDefinitions;
 let getShellConfig;
 let installedSkillService;
+const roomRuntime = createRoomRuntime({
+  nativeReply: (command, signal, delta) => nativeRoomReply(command, signal, delta, {
+    modelRuntime: sharedModelRuntime, validateArguments: validateToolArguments, extractFinalText,
+    getSupportedThinkingLevels, clampThinkingLevel,
+    isCommentary: (block) => textPhase(block) === "commentary",
+  }),
+  codexReply: runRoomCodex,
+  emit: (command, text) => emitEvent(command.roomId, command.messageId, "room", "room_text", text, undefined,
+    { roundId: command.roundId, memberId: command.memberId, messageId: command.messageId }),
+});
 const skillInstaller = () => installedSkillService ??= createSkillInstaller({ root: join(taoHome, "skills"), loadSkills: sdk.loadSkills });
 
 function commandProfile(command) {
@@ -253,8 +267,6 @@ function resourceLoaderOptions(permissionContext, profile = loadRuntimeProfile()
   return options;
 }
 
-const BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-
 function customToolSchema(configuration) {
   const fallback = {
     type: "object",
@@ -402,7 +414,7 @@ function sessionToolSelection(profile) {
     return [...new Set([...enabled, ...customTools, ...webTools])];
   }
   return customTools.length || webTools.length
-    ? [...new Set(["read", "bash", "edit", "write", ...customTools, ...webTools])]
+    ? [...new Set([...BUILTIN_TOOL_NAMES, ...customTools, ...webTools])]
     : undefined;
 }
 
@@ -419,6 +431,7 @@ function createRuntimeSettingsManager(profile = {}, model) {
 
   const providerRetry = userSettings.retry?.provider ?? {};
   return sdk.SettingsManager.inMemory(compactionSettings({
+    defaultTools: BUILTIN_TOOL_NAMES,
     ...userSettings,
     retry: {
       ...(userSettings.retry ?? {}),
@@ -2338,6 +2351,22 @@ function formatRuntimeError(error) {
 
 async function dispatch(command) {
   switch (command.type) {
+    case "room_reply":
+      return roomRuntime.reply(command);
+    case "room_model_levels": {
+      const levels = Object.create(null);
+      for (const [provider, id] of command.models) {
+        const model = sharedModelRuntime.getModel(provider, id);
+        if (model) (levels[provider] ??= Object.create(null))[id] = getSupportedThinkingLevels(model);
+      }
+      return levels;
+    }
+    case "room_read_attachments":
+      return roomAttachmentSnapshots(command.files, command.remainingCharacters);
+    case "room_abort":
+      return roomRuntime.abort(command);
+    case "room_codex_status":
+      return roomCodexStatus();
     case "prepare_docker_image":
       return prepareDockerImage();
     case "inspect_web_capabilities":
@@ -2361,7 +2390,7 @@ async function dispatch(command) {
       const profile = command.runtimeConfiguration ?? {};
       const definitions = createAllToolDefinitions("${workspacePath}");
       definitions.read = documentReadDefinition(definitions.read);
-      const names = sessionToolSelection(profile) ?? ["read", "bash", "edit", "write"];
+      const names = sessionToolSelection(profile) ?? BUILTIN_TOOL_NAMES;
       const delegationProfiles = (profile.delegation?.allowedProfileIds ?? []).map((profileId) => ({ profileId, name: "名称在运行时绑定" }));
       const tools = [...Object.values(definitions), ...configuredCustomTools(profile, "${workspacePath}"), ...createWebTools(sdk.defineTool, profile), ...createMcpTools(sdk.defineTool, profile, validateToolArguments), ...createSkillInstallTools(sdk.defineTool, skillInstaller(), profile, "preview"), ...coordinationTools({ ...command, delegationProfiles }), createDocumentationTool(sdk.defineTool)].filter((tool) => names.includes(tool.name) || COORDINATION_TOOLS.includes(tool.name) || tool.name === DOCS_TOOL_NAME);
       return contextTemplate({ profile, tools, buildSystemPrompt });
@@ -2436,7 +2465,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   cancelPendingPermissions(null, "Runtime 已关闭，权限请求已取消");
-  await Promise.allSettled([...sessionHandles.keys()].map(disposeSession));
+  await Promise.allSettled([roomRuntime.close(), ...[...sessionHandles.keys()].map(disposeSession)]);
   write({ type: "stopping" });
   process.exit(0);
 }
@@ -2448,7 +2477,7 @@ try {
   ({ buildSystemPrompt } = await import(pathToFileURL(join(piRoot, "packages", "coding-agent", "src", "core", "system-prompt.ts")).href));
   ({ createAllToolDefinitions } = await import(pathToFileURL(join(piRoot, "packages", "coding-agent", "src", "core", "tools", "index.ts")).href));
   ({ getShellConfig } = await import(pathToFileURL(join(piRoot, "packages", "coding-agent", "src", "utils", "shell.ts")).href));
-  ({ validateToolArguments } = await import(pathToFileURL(join(piRoot, "packages", "ai", "src", "index.ts")).href));
+  ({ validateToolArguments, getSupportedThinkingLevels, clampThinkingLevel } = await import(pathToFileURL(join(piRoot, "packages", "ai", "src", "index.ts")).href));
   sharedModelRuntime = await sdk.ModelRuntime.create({ authPath: join(taoHome, "auth.json"), modelsPath: join(taoHome, "models.json") });
   await sharedModelRuntime.refresh({ allowNetwork: false });
   write({ type: "ready", pid: process.pid, startedAt, sessionCount: 0 });

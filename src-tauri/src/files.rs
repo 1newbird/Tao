@@ -1,5 +1,7 @@
-use crate::models::{FileChange, WorkspaceEntry, WorkspaceFile, WorkspaceListing};
+use crate::models::{AttachmentReference, FileChange, WorkspaceEntry, WorkspaceFile, WorkspaceListing};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "windows")]
@@ -88,25 +90,49 @@ pub fn read_workspace_file(
     if !file.is_file() {
         return Err("只能预览文件".to_string());
     }
-    if !is_markdown_file(&file) {
-        return Err("当前阶段只支持 Markdown 和 MDX 文件预览".to_string());
-    }
-    let metadata = fs::metadata(&file).map_err(|error| format!("无法读取文件信息：{error}"))?;
-    if metadata.len() > MAX_PREVIEW_BYTES {
-        return Err("文件过大，当前预览限制为 2 MB".to_string());
-    }
-    let content = fs::read_to_string(&file).map_err(|error| format!("无法读取文件：{error}"))?;
+    let size = fs::metadata(&file).map_err(|error| format!("无法读取文件信息：{error}"))?.len();
+    let extension = file.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (content, language, note) = if matches!(extension.as_str(), "pdf" | "docx") {
+        let reference = AttachmentReference {
+            path: file.to_string_lossy().into_owned(),
+            name: file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            extension, size,
+        };
+        let doc = crate::room_turns::read_attachment_snapshots(app, &[reference], 12_000)?
+            .pop().ok_or("文档没有可预览的正文")?;
+        (doc.text, "document", Some(doc.note).filter(|note| !note.is_empty()))
+    } else {
+        let (content, language) = text_or_image_preview(&file, &extension, size)?;
+        (content, language, None)
+    };
     Ok(WorkspaceFile {
         path: relative_to_root(&root, &file)?,
-        content,
-        language: file
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| if value.eq_ignore_ascii_case("mdx") { "mdx" } else { "markdown" })
-            .unwrap_or("markdown")
-            .to_string(),
-        size: metadata.len(),
+        content, language: language.into(), size, note,
     })
+}
+
+fn text_or_image_preview(file: &Path, extension: &str, size: u64) -> Result<(String, &'static str), String> {
+    let image_type = match extension {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    };
+    let limit = if image_type.is_some() { 8 * 1024 * 1024 } else { MAX_PREVIEW_BYTES };
+    if size > limit { return Err(format!("文件超过 {} MB 预览上限", limit / (1024 * 1024))); }
+    let mut bytes = Vec::with_capacity(size as usize);
+    fs::File::open(file).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("无法读取文件：{error}"))?;
+    if bytes.len() as u64 > limit { return Err("文件在读取时超过预览上限".into()); }
+    if let Some(mime) = image_type {
+        return Ok((format!("data:{mime};base64,{}", STANDARD.encode(bytes)), "image"));
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let text = std::str::from_utf8(bytes).ok().filter(|s| !s.contains('\0'))
+        .ok_or("该文件无法作为 UTF-8 文本预览")?;
+    let language = match extension { "mdx" => "mdx", "md" | "markdown" => "markdown", _ => "text" };
+    Ok((text.to_owned(), language))
 }
 
 pub fn read_workspace_diff(
@@ -137,6 +163,7 @@ pub fn read_workspace_diff(
         path: path_text,
         size: content.len() as u64,
         language: "diff".to_string(),
+        note: None,
         content,
     })
 }
@@ -202,13 +229,6 @@ fn relative_to_root(root: &Path, path: &Path) -> Result<String, String> {
 
 fn relative_path_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
-}
-
-fn is_markdown_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase).as_deref(),
-        Some("md" | "markdown" | "mdx")
-    )
 }
 
 fn git_changes(root: &Path) -> (bool, Vec<FileChange>) {
@@ -284,4 +304,27 @@ fn parse_git_status_line(line: &str) -> Option<FileChange> {
         path,
         status: status.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_preview_reads_bounded_text_and_images_under_the_selected_root() {
+        let dir = std::env::temp_dir().join(crate::storage::new_id("room-workspace-preview"));
+        fs::create_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let file = root.join("sample.txt");
+        fs::write(&file, "\u{feff}原文 <script>").unwrap();
+        assert_eq!(resolve_existing_path(&root, "sample.txt").unwrap(), file);
+        assert!(resolve_existing_path(&root, "../sample.txt").is_err());
+        assert_eq!(text_or_image_preview(&file, "txt", 18).unwrap(), ("原文 <script>".into(), "text"));
+        assert!(text_or_image_preview(&file, "txt", MAX_PREVIEW_BYTES + 1).is_err());
+        fs::write(&file, [0, 1, 2]).unwrap();
+        assert!(text_or_image_preview(&file, "txt", 3).is_err());
+        assert_eq!(text_or_image_preview(&file, "png", 3).unwrap(), ("data:image/png;base64,AAEC".into(), "image"));
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 }

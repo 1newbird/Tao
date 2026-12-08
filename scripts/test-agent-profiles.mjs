@@ -1,8 +1,22 @@
 import assert from "node:assert/strict";
-import { catalogWithEditor, defaultDelegation, editorConfiguration, emptyConfiguration, exportProfile, mergeCatalog, safeSnapshot } from "../src/agent-profiles.ts";
+import { catalogWithEditor, catalogWithoutProfile, defaultDelegation, editorConfiguration, emptyConfiguration, exportProfile, mergeCatalog, safeSnapshot } from "../src/agent-profiles.ts";
+import { enabledWebTools } from "../src-tauri/runtime/web-tools.mjs";
+import { roomWebTools } from "../src-tauri/runtime/room-runtime.mjs";
+import { inspectWebCapabilities } from "../src-tauri/runtime/capability-status.mjs";
 
 const tool = { id: "lookup", name: "lookup", label: "查询", description: "test", kind: "http", enabled: true, permissionMode: "ask", command: "", executable: "", arguments: "[]", timeoutMs: 1000, allowedHosts: ["example.com"], method: "GET", url: "https://example.com/?q={{input}}", headers: '{"Authorization":"Bearer {{env:TOOL_KEY}}"}', bodyTemplate: "", inputSchema: '{"type":"object"}' };
 assert.equal(emptyConfiguration().delegation.enabled, true);
+assert.equal(emptyConfiguration().web.provider, "mwmbl");
+assert.equal(emptyConfiguration().web.searchEnabled, false);
+assert.equal(emptyConfiguration().web.fetchEnabled, true);
+assert.equal(emptyConfiguration().web.defaultsVersion, 2);
+assert.equal(emptyConfiguration().toolPermissions.web_search, undefined);
+assert.equal(emptyConfiguration().toolPermissions.web_fetch.mode, "allow");
+const fresh = emptyConfiguration();
+assert.deepEqual(enabledWebTools(fresh), ["web_fetch"]);
+assert.deepEqual(roomWebTools(fresh).map(({name}) => name), ["web_fetch"]);
+assert.equal(inspectWebCapabilities(fresh).search.state, "disabled");
+assert.equal(inspectWebCapabilities(fresh).fetch.state, "enabled");
 assert.equal(defaultDelegation().enabled, false, "旧的缺省委派配置不应自动开启");
 const catalog = { schemaVersion: 1, revision: 1, defaultProfileId: "a", profiles: [
   { id: "a", name: "A", description: "", revision: 1, configuration: { ...emptyConfiguration(), systemPrompt: "A" }, customToolIds: ["lookup"] },
@@ -42,4 +56,13 @@ assert.equal(exportedTeam.profiles.length, 2);
 const mergedTeam = mergeCatalog(teamCatalog, exportedTeam);
 assert.deepEqual(mergedTeam.profiles[2].configuration.delegation.allowedProfileIds, ["a_import", "b_import"]);
 assert.deepEqual(teamCatalog.profiles[0].configuration.delegation.allowedProfileIds, ["a", "b"]);
-console.log("通过：组合编辑隔离、工具引用、导入合并、模板占位符和导出脱敏。");
+const withProject = { ...catalog, workspaceDefaults: [...catalog.workspaceDefaults, { workspacePath: "D:/second", profileId: "b" }] };
+const afterDeletion = catalogWithoutProfile(withProject, "b");
+assert.deepEqual(afterDeletion.profiles, [catalog.profiles[0]]);
+assert.deepEqual(afterDeletion.workspaceDefaults, catalog.workspaceDefaults);
+assert.equal(afterDeletion.tools[0].url, tool.url);
+assert.equal(catalogWithoutProfile(edited, "b").profiles[0].configuration.systemPrompt, "A changed");
+assert.equal(afterDeletion.profiles[0].configuration.systemPrompt, "A");
+assert.throws(() => catalogWithoutProfile(catalog, "a"), /全局默认/);
+assert.throws(() => catalogWithoutProfile(teamCatalog, "b"), /子代理组合/);
+console.log("通过：组合编辑隔离、删除与项目默认、工具引用、导入合并、模板占位符和导出脱敏。");

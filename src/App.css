@@ -621,7 +621,7 @@ button {
   overflow: hidden;
 }
 
-.conversation-title > span:first-child {
+.conversation-title-text {
   min-width: 0;
   overflow: hidden;
   font-size: 13px;
@@ -629,6 +629,24 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.room-history-row .conversation-item { padding-right: 36px; }
+.room-history-row .conversation-title > svg { flex: none; }
+.room-history-row .room-history-more { opacity: 1; }
+.room-history-more svg { fill: currentColor; stroke: none; }
+.room-history-pin { width: 12px; height: 12px; color: var(--profile-muted); }
+
+.room-rename-dialog {
+  width: min(360px, calc(100vw - 32px)); padding: 20px; margin: auto;
+  color: var(--profile-text); background: var(--profile-surface); border: 1px solid var(--profile-edge);
+  border-radius: 12px; box-shadow: 0 16px 54px #2128202b;
+}
+.room-rename-dialog::backdrop { background: #171a1738; }
+.room-rename-dialog form { display: grid; gap: 16px; }
+.room-rename-dialog h2 { margin: 0; font-size: 16px; }
+.room-rename-dialog .delete-confirm-actions { grid-column: auto; margin: 0; }
+.room-rename-error { margin: 0; color: #b44539; font-size: 13px; overflow-wrap: anywhere; }
+.theme-dark .room-rename-error { color: #ffa79b; }
 
 .conversation-runtime-mark {
   display: inline-block;
@@ -3305,8 +3323,28 @@ button {
   background: #ffffff;
 }
 
-.legacy-provider-manager {
-  display: none;
+.provider-add-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.provider-add-actions button {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.workspace-content:has(.provider-settings-section) { padding-inline: clamp(16px, 3vw, 48px); }
+.provider-settings-section { container: provider-settings / inline-size; }
+.provider-settings-section .setting-field { min-width: 0; }
+.provider-settings-section .setting-field small { overflow-wrap: anywhere; }
+@container provider-settings (max-width: 560px) {
+  .provider-settings-section .two-column-settings { grid-template-columns: minmax(0, 1fr); }
 }
 
 .provider-manager-toolbar {
@@ -3485,25 +3523,11 @@ button {
   border-top: 1px solid #eeeeeb;
 }
 
-.provider-model-picker {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: end;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.provider-model-picker .setting-field {
-  margin-top: 0;
-}
-
-.provider-default-button {
-  min-height: 34px;
-  padding: 0 10px;
-  border-radius: 7px;
-  font-size: 11px;
-  white-space: nowrap;
-}
+.provider-model-directory { margin-top: 14px; font-size: 13px; }
+.provider-model-directory summary { width: fit-content; cursor: pointer; }
+.provider-model-directory ul { max-height: 12rem; overflow-y: auto; margin: 7px 0 0; padding-left: 1.4em; }
+.provider-model-directory li { padding: 3px 0; overflow-wrap: anywhere; }
+.provider-model-directory small { margin-inline-start: 6px; opacity: .72; }
 
 .provider-current-note {
   margin-top: 10px;
@@ -3891,6 +3915,24 @@ button {
   margin-top: 14px;
   border-top: 1px solid #eeeeec;
   overflow: hidden;
+}
+
+.file-back-to-directory { display: none; }
+.workspace-image-preview { display: block; max-width: 100%; height: auto; margin: auto; }
+.workspace-document-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.65; }
+.workspace-document-preview p { font-size: 12px; opacity: .75; }
+.room-files-drawer { container: room-files / inline-size; }
+.room-files-drawer .file-empty-state .secondary-button { margin-top: 10px; }
+
+@container room-files (max-width: 590px) {
+  .room-files-drawer .files-panel { display: flex; flex-direction: column; }
+  .room-files-drawer .files-inner-resize,
+  .room-files-drawer .files-panel:not(.showing-file) .file-preview-pane,
+  .room-files-drawer .files-panel.showing-file .file-directory-pane { display: none; }
+  .room-files-drawer .file-preview-pane, .room-files-drawer .file-directory-pane { flex: 1; }
+  .room-files-drawer .file-back-to-directory { display: inline-block; }
+  .room-files-drawer .file-preview-toolbar { flex-wrap: wrap; gap: 6px; }
+  .room-files-drawer .file-preview-content { padding: 12px; }
 }
 
 .file-preview-pane,
@@ -4909,8 +4951,6 @@ button {
   .provider-manager-actions { justify-content: flex-end; }
   .provider-card-header { align-items: flex-start; }
   .provider-card-meta { flex-wrap: wrap; }
-  .provider-model-picker { grid-template-columns: minmax(0, 1fr); }
-  .provider-default-button { justify-self: start; }
   .message-column, .composer-area, .chat-header-inner { width: calc(100% - 32px); }
   .message.user .message-body { max-width: 88%; }
   .files-panel { grid-template-columns: minmax(0, 1fr) 8px minmax(180px, var(--tao-files-directory-width)); }

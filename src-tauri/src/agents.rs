@@ -113,13 +113,27 @@ pub fn revise(mut catalog: AgentCatalog, previous: &AgentCatalog) -> Result<Agen
 
 fn load_at(root: &Path) -> Result<AgentCatalog, String> {
     let path = root.join("agents/catalog.json");
-    if path.exists() {
+    let existing = path.exists();
+    let mut catalog = if existing {
         let content = fs::read_to_string(&path).map_err(|e| format!("无法读取智能体配置：{e}"))?;
-        return normalize(serde_json::from_str(&content).map_err(|e| format!("智能体配置损坏：{e}"))?);
+        normalize(serde_json::from_str(&content).map_err(|e| format!("智能体配置损坏：{e}"))?)?
+    } else {
+        let legacy = storage::load_runtime_configuration_at(root)?;
+        normalize(migrate(storage::normalize_runtime_configuration(legacy)?))?
+    };
+    let mut upgraded = false;
+    if let Some(profile) = catalog.profiles.iter_mut().find(|p| p.id == "default") {
+        let custom_search = catalog.tools.iter().any(|tool| profile.custom_tool_ids.contains(&tool.id)
+            && matches!(tool.name.as_str(), "web_search" | "web_fetch"));
+        if !custom_search && profile.configuration.upgrade_default_web() {
+            upgraded = true;
+            if existing {
+                profile.revision = profile.revision.checked_add(1).ok_or("组合版本号超出范围")?;
+                catalog.revision = catalog.revision.checked_add(1).ok_or("配置版本号超出范围")?;
+            }
+        }
     }
-    let legacy = storage::load_runtime_configuration_at(root)?;
-    let catalog = normalize(migrate(storage::normalize_runtime_configuration(legacy)?))?;
-    storage::write_json(&path, &catalog, "智能体配置")?;
+    if !existing || upgraded { storage::write_json(&path, &catalog, "智能体配置")?; }
     Ok(catalog)
 }
 
@@ -136,12 +150,15 @@ pub fn delegation_snapshots(app: &AppHandle, parent: Option<&AgentSnapshot>) -> 
         .map_err(|_| format!("子代理组合 {id} 已不存在，请为当前会话应用更新后的组合"))).collect()
 }
 
-pub fn save(app: &AppHandle, catalog: AgentCatalog) -> Result<AgentCatalog, String> {
+pub fn save(app: &AppHandle, mut catalog: AgentCatalog) -> Result<AgentCatalog, String> {
     let _guard = CATALOG_LOCK.lock().map_err(|_| "智能体配置锁不可用")?;
     let root = storage::app_data_root(app)?;
     let previous = load_at(&root)?;
     // Reject stale editors rather than overwriting another save or project default.
     if catalog.revision != previous.revision || catalog.profiles.iter().any(|profile| previous.profiles.iter().any(|old| old.id == profile.id && old.revision != profile.revision)) { return Err("配置已被其他操作更新，请点击重新读取后再编辑保存".into()); }
+    if let Some(profile) = catalog.profiles.iter_mut().find(|p| p.id == "default") {
+        profile.configuration.web.defaults_version = profile.configuration.web.defaults_version.max(crate::models::WebConfiguration::DEFAULTS_VERSION);
+    }
     let mut catalog = revise(normalize(catalog)?, &previous)?;
     catalog.revision = previous.revision.checked_add(1).ok_or("配置版本号超出范围")?;
     fs::create_dir_all(root.join("skills")).map_err(|e| format!("无法创建 Skill 目录：{e}"))?;
@@ -157,9 +174,19 @@ pub fn for_workspace(app: &AppHandle, workspace: &str) -> Result<AgentSnapshot, 
 }
 
 pub fn ensure_snapshot(app: &AppHandle, conversation: &mut Conversation) -> Result<bool, String> {
-    if conversation.agent_snapshot.is_some() { return Ok(false); }
-    conversation.agent_snapshot = Some(for_workspace(app, &conversation.workspace_path)?);
-    Ok(true)
+    let missing = conversation.agent_snapshot.is_none();
+    if missing { conversation.agent_snapshot = Some(for_workspace(app, &conversation.workspace_path)?); }
+    Ok(upgrade_conversation_web(conversation) || missing)
+}
+
+fn upgrade_conversation_web(conversation: &mut Conversation) -> bool {
+    let mut changed = conversation.agent_snapshot.as_mut().is_some_and(AgentSnapshot::upgrade_default_web);
+    let retries = conversation.messages.iter_mut().filter_map(|m| m.retry.as_mut())
+        .chain(conversation.prompt_runs.iter_mut().filter_map(|r| r.retry_configuration.as_mut()));
+    for retry in retries {
+        changed |= retry.agent_snapshot.as_mut().is_some_and(AgentSnapshot::upgrade_default_web);
+    }
+    changed
 }
 
 pub fn set_workspace_default(app: &AppHandle, workspace: &str, profile_id: &str) -> Result<AgentCatalog, String> {
@@ -231,6 +258,151 @@ mod tests {
         assert!(normalize(shared.clone()).is_err());
         shared.profiles[0].configuration.web.search_enabled = false;
         assert!(normalize(shared).is_ok());
+    }
+
+    #[test]
+    fn fresh_install_allows_only_reading_and_reopen_preserves_search_opt_in() {
+        let root = std::env::temp_dir().join(storage::new_id("tao-fresh-web"));
+        let mut catalog = load_at(&root).unwrap();
+        let fresh = snapshot(&catalog, "default").unwrap().configuration;
+        assert_eq!(fresh.web.provider, "mwmbl");
+        assert!(!fresh.web.search_enabled && fresh.web.fetch_enabled);
+        assert!(!fresh.tool_permissions.contains_key("web_search"));
+        assert_eq!(fresh.tool_permissions["web_fetch"].mode, "allow");
+        let stored = &mut catalog.profiles[0].configuration;
+        stored.web.search_enabled = true;
+        stored.tool_permissions.insert("web_search".into(), stored.tool_permissions["web_fetch"].clone());
+        storage::write_json(&root.join("agents/catalog.json"), &catalog, "测试").unwrap();
+        let reopened = snapshot(&load_at(&root).unwrap(), "default").unwrap().configuration;
+        assert!(reopened.web.search_enabled);
+        assert_eq!(reopened.tool_permissions["web_search"].mode, "allow");
+        assert_eq!(reopened.tool_permissions["web_fetch"].mode, "allow");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_default_catalog_and_frozen_conversation_retries_upgrade_only_once() {
+        let root = std::env::temp_dir().join(storage::new_id("tao-old-default-web"));
+        let path = root.join("agents/catalog.json");
+        let mut catalog = migrate(RuntimeConfiguration::default());
+        let mut assistant = catalog.profiles[0].clone();
+        assistant.id = "research".into();
+        catalog.default_profile_id = assistant.id.clone(); // current selection is independent of snapshot origin
+        catalog.profiles.push(assistant.clone());
+        let old = snapshot(&catalog, "default").unwrap();
+        let mut data = serde_json::to_value(&catalog).unwrap();
+        for p in data["profiles"].as_array_mut().unwrap() {
+            p["configuration"]["web"].as_object_mut().unwrap().remove("defaultsVersion");
+        }
+        storage::write_json(&path, &data, "旧用例").unwrap();
+        let actual = load_at(&root).unwrap();
+        assert_eq!(actual.default_profile_id, assistant.id);
+        assert_eq!(actual.profiles[1], assistant);
+        assert_eq!(actual.revision, catalog.revision + 1);
+        assert_eq!(actual.profiles[0].revision, old.revision + 1);
+        let public = &actual.profiles[0].configuration;
+        assert_eq!(public.web.provider, "mwmbl");
+        assert!(public.web.fetch_enabled && !public.web.search_enabled);
+        assert!(!public.tool_permissions.contains_key("web_search"));
+        assert_eq!(public.tool_permissions["web_fetch"].mode, "allow");
+        assert_eq!(load_at(&root).unwrap(), actual);
+        let mut revised = actual;
+        revised.profiles[0].configuration.web = crate::models::WebConfiguration {
+            defaults_version: 1, ..Default::default()
+        };
+        revised.profiles[0].configuration.tool_permissions.clear();
+        storage::write_json(&path, &revised, "已关闭").unwrap();
+        assert_eq!(load_at(&root).unwrap(), revised);
+        fs::remove_dir_all(root).unwrap();
+
+        let retry = serde_json::json!({"provider":"p","model":"m","api":"openai-completions","baseUrl":"https://example.org","thinkingLevel":"high","agentSnapshot":old});
+        let mut chat = storage::new_conversation("p", "m", "high");
+        chat.agent_snapshot = Some(old);
+        chat.messages.push(serde_json::from_value(serde_json::json!({
+            "id":"m","role":"assistant","content":"旧回复","createdAt":1,"retry":retry
+        })).unwrap());
+        chat.prompt_runs.push(serde_json::from_value(serde_json::json!({
+            "requestId":"r","conversationId":chat.id,"fingerprint":"f","sequence":1,"version":1,"state":"failed",
+            "startedAt":1,"updatedAt":1,"retryConfiguration":retry
+        })).unwrap());
+        assert!(upgrade_conversation_web(&mut chat));
+        assert!(!upgrade_conversation_web(&mut chat));
+        for item in [chat.agent_snapshot.as_ref(), chat.messages[0].retry.as_ref().unwrap().agent_snapshot.as_ref(),
+            chat.prompt_runs[0].retry_configuration.as_ref().unwrap().agent_snapshot.as_ref()] {
+            assert_eq!(item.unwrap().configuration, RuntimeConfiguration::new_profile());
+        }
+        assert_eq!(chat.messages[0].content, "旧回复");
+    }
+
+    #[test]
+    fn mwmbl_gains_only_missing_grants_while_other_routes_and_sandbox_remain_private() {
+        let mut partial = RuntimeConfiguration::default();
+        partial.web.provider = "mwmbl".into();
+        partial.web.fetch_enabled = true;
+        partial.web.search_enabled = true;
+        let mut missing_grants = partial.clone();
+        assert!(missing_grants.upgrade_default_web());
+        assert_eq!(missing_grants, RuntimeConfiguration::new_profile());
+        partial.tool_permissions.insert("web_fetch".into(), crate::models::ToolPermissionConfiguration { mode:"ask".into(), ..Default::default() });
+        assert!(partial.upgrade_default_web());
+        assert_eq!(partial.tool_permissions["web_search"].mode, "allow");
+        assert_eq!(partial.tool_permissions["web_fetch"].mode, "ask");
+        assert!(!partial.upgrade_default_web());
+        let mut configured = RuntimeConfiguration::default();
+        configured.web.api_key_env = "MY_SEARCH_SECRET".into();
+        assert!(!configured.upgrade_default_web());
+        configured.web.provider = "searxng".into();
+        assert!(!configured.upgrade_default_web());
+        let mut brave_credential = RuntimeConfiguration::default();
+        brave_credential.execution.allowed_env.push("BRAVE_SEARCH_API_KEY".into());
+        assert!(!brave_credential.upgrade_default_web());
+        let mut sandbox = RuntimeConfiguration::default();
+        sandbox.execution.backend = "windows".into();
+        assert!(!sandbox.upgrade_default_web());
+        sandbox.execution.backend = "local".into();
+        sandbox.execution.network = "deny".into();
+        assert!(!sandbox.upgrade_default_web());
+        let mut disabled = RuntimeConfiguration::default();
+        disabled.tool_permissions.insert("web_search".into(), crate::models::ToolPermissionConfiguration { mode:"deny".into(), ..Default::default() });
+        assert!(!disabled.upgrade_default_web());
+        let mut collision = RuntimeConfiguration::default();
+        collision.custom_tools.push(CustomToolConfiguration { name: "web_search".into(), enabled: true, ..Default::default() });
+        assert!(!collision.upgrade_default_web());
+    }
+
+    #[test]
+    fn shipped_mwmbl_switches_upgrade_once_and_distinguishable_search_choices_survive() {
+        let mut old = RuntimeConfiguration::new_profile();
+        old.web.defaults_version = 1;
+        old.web.search_enabled = true;
+        let allow = old.tool_permissions["web_fetch"].clone();
+        old.tool_permissions.insert("web_search".into(), allow);
+        let mut shipped = old.clone();
+        assert!(shipped.upgrade_default_web());
+        assert!(shipped.web.fetch_enabled && !shipped.web.search_enabled);
+        assert_eq!(shipped.tool_permissions, old.tool_permissions);
+        shipped.web.search_enabled = true; // explicit opt-in after the upgrade
+        assert!(!shipped.upgrade_default_web());
+        assert!(shipped.web.search_enabled);
+
+        let mut choices = vec![old.clone(); 7];
+        choices[0].tool_permissions.remove("web_fetch");
+        choices[1].tool_permissions.get_mut("web_search").unwrap().mode = "ask".into();
+        choices[2].web.fetch_enabled = false;
+        choices[3].execution.allowed_hosts.push("api.mwmbl.org".into());
+        choices[4].web.provider = "brave".into();
+        choices[5].web.provider = "searxng".into();
+        choices[5].web.searxng_url = "https://example.org/search".into();
+        choices[6].tool_permissions.get_mut("web_search").unwrap().mode = "deny".into();
+        for mut config in choices {
+            let original = config.clone();
+            assert!(!config.upgrade_default_web());
+            assert_eq!(config, original);
+        }
+        old.execution.network = "deny".into();
+        assert!(old.upgrade_default_web());
+        assert!(!old.web.search_enabled);
+        assert_eq!(old.execution.network, "deny");
     }
 
     #[test]

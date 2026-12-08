@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { executionConfiguration, assertCredentialReferences } from "./execution-policy.mjs";
 import { assertHttpTarget } from "./policy.mjs";
-import { webConfiguration, isPublicAddress, isPrivateSearchAddress } from "./web-tools.mjs";
+import { webConfiguration, isPublicAddress, isPrivateSearchAddress, MWMBL_SEARCH_URL } from "./web-tools.mjs";
 
 const status = (state, label, detail, action) => ({ state, label, detail, action });
 
@@ -14,17 +14,20 @@ export function inspectWebCapabilities(profile = {}, environment = process.env) 
     ? status("blocked", "联网被禁止", "当前组合的执行策略禁止工具联网。", "execution")
     : profile.toolPermissions?.[tool]?.mode === "deny"
       ? status("blocked", "工具被禁止", "当前组合禁止使用此工具。", "agent") : null;
-  let search = status("disabled", "未启用", "搜索需要单独配置服务；连接模型 API 不会自动开启搜索。", "web");
+  let search = status("disabled", "未启用", "可在组合的“联网检索”中开启搜索并选择服务。Mwmbl 无需密钥。", "web");
   if (profile.web?.searchEnabled) {
     search = restriction("web_search");
     if (!search) {
       try {
         const web = webConfiguration(profile.web);
-        const endpoint = assertHttpTarget(web.provider === "searxng" ? web.searxngUrl : "https://api.search.brave.com/res/v1/web/search", policy.allowedHosts);
+        const endpoints = { mwmbl: MWMBL_SEARCH_URL, searxng: web.searxngUrl, brave: "https://api.search.brave.com/res/v1/web/search" };
+        const endpoint = assertHttpTarget(endpoints[web.provider], policy.allowedHosts);
         const host = endpoint.hostname.replace(/^\[|\]$/g, "");
         if ((isIP(host) && !isPublicAddress(host) && !(web.allowPrivateSearch && isPrivateSearchAddress(host))) || (host === "localhost" && !web.allowPrivateSearch)) {
           search = status("blocked", "接口地址受限", "本机或私网搜索接口需单独授权；特殊地址始终禁止。", "web");
-        } else if (web.provider !== "searxng") {
+        } else if (web.provider === "mwmbl") {
+          search = status("unverified", "Mwmbl · 待测试", "使用 Mwmbl 公开搜索，无需密钥。连接和匿名额度以实际请求为准。", "web");
+        } else if (web.provider === "brave") {
           assertCredentialReferences(`{{env:${web.apiKeyEnv}}}`, profile.execution);
           search = environment[web.apiKeyEnv]?.trim()
             ? status("unverified", "已配置 · 待测试", "已检测到搜索凭据，尚未验证服务连接。", "web")

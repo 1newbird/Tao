@@ -36,11 +36,11 @@ function MenuActions({ actions }: { actions: ProfileMenuAction[] }) {
   ));
 }
 
-export function ProfileActionMenu({ label, children, actions, disabled = false }: { label: string; children: ReactNode; actions: ProfileMenuAction[]; disabled?: boolean }) {
+export function ProfileActionMenu({ label, children, actions, disabled = false, triggerClassName = "profile-more-button" }: { label: string; children: ReactNode; actions: ProfileMenuAction[]; disabled?: boolean; triggerClassName?: string }) {
   const surface = useMenuSurface(disabled);
   return (
     <Menu.Root modal={false} open={surface.open} onOpenChange={surface.setOpen}>
-      <Menu.Trigger asChild><button ref={surface.trigger} className="profile-more-button" type="button" aria-label={label} title={label} disabled={disabled}>{children}</button></Menu.Trigger>
+      <Menu.Trigger asChild><button ref={surface.trigger} className={triggerClassName} type="button" aria-label={label} title={label} disabled={disabled}>{children}</button></Menu.Trigger>
       <Menu.Portal container={surface.container}>
         <Menu.Content className="tao-menu profile-action-menu" align="end" sideOffset={8} collisionPadding={12} aria-label={label} onEscapeKeyDown={(event) => event.stopPropagation()}>
           <MenuActions actions={actions} />
@@ -48,6 +48,31 @@ export function ProfileActionMenu({ label, children, actions, disabled = false }
       </Menu.Portal>
     </Menu.Root>
   );
+}
+
+export function DeleteProfileDialog({ name, saved, busy, error, onCancel, onConfirm }: {
+  name: string; saved: boolean; busy: boolean; error: string;
+  onCancel: () => void; onConfirm: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
+  return <dialog ref={ref} className="delete-confirm-dialog delete-profile-dialog" role="alertdialog" aria-labelledby="delete-profile-heading" aria-describedby="delete-profile-detail"
+    onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}>
+    <div className="delete-confirm-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5" /></svg></div>
+    <div className="delete-confirm-content">
+      <h2 id="delete-profile-heading">{saved ? "删除已保存的组合" : "移除未保存的组合"}</h2>
+      <p id="delete-profile-detail">{saved ? `删除「${name}」后，新会话和聊天室将无法再选择它。已有会话保留原配置。` : `确定丢弃「${name}」的草稿？`}</p>
+      {error && <p role="alert">{error}</p>}
+    </div>
+    <div className="delete-confirm-actions">
+      <button type="button" autoFocus className="secondary-button" disabled={busy} onClick={onCancel}>取消</button>
+      <button type="button" className="danger-button" disabled={busy} onClick={onConfirm}>{busy ? "正在删除…" : "确认删除"}</button>
+    </div>
+  </dialog>;
 }
 
 export function ConversationProfileMenu({ profiles, value, name, revision, defaultProfileId, projectProfileId, disabled, actions, onSelect }: {

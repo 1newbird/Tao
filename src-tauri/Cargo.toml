@@ -1,6 +1,6 @@
 [package]
 name = "tao"
-version = "0.3.1"
+version = "0.4.0"
 license = "PolyForm-Noncommercial-1.0.0"
 description = "A Tauri App"
 authors = ["you"]
@@ -19,6 +19,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"

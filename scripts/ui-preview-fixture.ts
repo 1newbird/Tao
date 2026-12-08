@@ -6,6 +6,12 @@ import type { TeamView } from "../src/collaboration-types";
 const scrollScenario = new URLSearchParams(location.search).get("scenario") === "scroll";
 const collaborationScenario = new URLSearchParams(location.search).get("scenario") === "collaboration";
 const showcaseScenario = new URLSearchParams(location.search).get("scenario") === "showcase";
+const modelScenario = new URLSearchParams(location.search).get("scenario");
+const accountScenario = modelScenario === "account-models";
+// Only the account fixture shares its mock disk across tabs to exercise a
+// second window reopening its picker after the first has changed settings.
+const modelStorage = accountScenario ? localStorage : sessionStorage;
+const modelStateKey = ["model-settings", "empty-model-settings", "account-models"].includes(modelScenario ?? "") ? `tao-preview-${modelScenario}` : null;
 const previewReport = `# 多智能体协作测试报告
 
 ## 订单核对
@@ -55,7 +61,36 @@ const profiles: AgentProfile[] = [
   { id: "long", name: "复杂领域资料分析与流程编排助手的长名称", description: "用于检查长名称的折行和菜单呈现", revision: 1, configuration: emptyConfiguration(), customToolIds: [], defaultModel: null },
 ];
 let catalog: AgentCatalog = { schemaVersion: 1, revision: 1, defaultProfileId: "default", profiles, tools: [tool], workspaceDefaults: [{ workspacePath: "d:/preview/project", profileId: "research" }] };
-const settings = { provider: "preview", model: "tao-preview", baseUrl: "", api: "openai-completions", thinkingLevel: "medium", permissionTimeoutMs: 60000, theme: new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light", accentColor: "tao", providers: [{ id: "preview", name: "预览模型", baseUrl: "", api: "openai-completions", models: [{ id: "tao-preview", name: "Tao Preview", reasoning: true }] }] };
+let settings = { provider: "preview", model: "tao-preview", baseUrl: "", api: "openai-completions", thinkingLevel: "medium", permissionTimeoutMs: 60000, theme: new URLSearchParams(location.search).get("theme") === "dark" ? "dark" : "light", accentColor: "tao", providers: [{ id: "preview", name: "预览模型", baseUrl: "", api: "openai-completions", models: [{ id: "tao-preview", name: "Tao Preview", reasoning: true }] }] };
+let previewAuth: Record<string, boolean> = { preview: true };
+let previewAccounts: Record<string, string> = {};
+function fixtureAccount(key: unknown) {
+  return key === "preview-account-a" ? "A" : key === "preview-account-b" ? "B" : "";
+}
+if (modelScenario === "empty-model-settings") {
+  settings = { ...settings, provider: "openai", model: "gpt-4o-mini", providers: [] };
+  previewAuth = {};
+}
+if (modelStateKey) {
+  catalog.profiles[1].defaultModel = { provider: "retired", model: "legacy-model", thinkingLevel: "low" };
+  readModelPreview();
+}
+function readModelPreview() {
+  const saved = modelStateKey && modelStorage.getItem(modelStateKey);
+  if (saved) ({ settings, previewAuth, previewAccounts = {}, catalog } = JSON.parse(saved));
+}
+function saveModelPreview(part: "catalog" | "settings") {
+  if (!modelStateKey) return;
+  const previous = JSON.parse(modelStorage.getItem(modelStateKey) || "{}");
+  const saved = { settings, previewAuth, previewAccounts, catalog, ...previous };
+  Object.assign(saved, part === "catalog" ? { catalog } : { settings, previewAuth, previewAccounts });
+  modelStorage.setItem(modelStateKey, JSON.stringify(saved));
+}
+const templateModels = [
+  { provider: "openai", id: "gpt-4o-mini", name: "GPT-4o mini", reasoning: false, baseUrl: "https://api.openai.com/v1", api: "openai-completions" },
+  { provider: "deepseek", id: "deepseek-chat", name: "DeepSeek Chat", reasoning: false, baseUrl: "https://api.deepseek.com", api: "openai-completions" },
+  { provider: "anthropic", id: "claude-example", name: "Claude Preview", reasoning: true, baseUrl: "https://api.anthropic.com", api: "anthropic-messages" },
+].map((model) => ({ ...model, builtIn: true, contextWindow: 128000 }));
 const contextBase = "You are Tao, an assistant that helps users complete tasks with the tools and context available in this conversation.\n\nAvailable tools:\n- read: Read files and verify evidence\n\nGuidelines:\n- Be concise in your responses\n- Show file paths clearly";
 const contextTools = [{ name: "read", description: "读取工作区内的文件，核对资料来源。", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
 const contextPlatform = "[Tao 执行规则]\n遵守讨论、只读或执行范围。执行后验证，不虚构操作与结果；失败后核实原因与副作用。\n\n工作过程说明：在关键步骤说明真实进展。\n\n[Tao 按需资料]\n需要了解平台能力时，使用 read_tao_doc 按专题查阅；不预载正文。（此处为 UI 模拟摘要）";
@@ -71,6 +106,10 @@ const contextPreview = (configuration: AgentProfile["configuration"]) => {
 const initialContext = { schemaVersion: 1, policyVersion: "tao-context-v1", conversationId: "preview-chat", requestId: "preview-request", capturedAt: Date.now(), conversationStart: true, profile: { profileId: "default", name: "默认助手", revision: 1 }, model: { provider: "preview", id: "tao-preview", api: "openai-completions" }, environment: { workspacePath: "D:/preview/project", permissionMode: "ask", operatingSystem: "win32（模拟）", shell: "bash 工具使用可用的 Bash", localTime: "2026-10-19 10:00:00 GMT+8", timeZone: "Asia/Shanghai" }, systemPrompt: `${contextBase}\n\n工作过程说明：在关键步骤说明进展。\n\n工作区：D:/preview/project\n权限模式：ask\n提示词不会授予额外权限。`, systemPromptTruncated: false, sources: [{ title: "基础提示词", source: "Tao 内置默认（模拟）" }, { title: "工作说明与附加要求", source: "Tao 内置 + 会话组合 v1" }, { title: "环境与权限", source: "本轮请求开始时的 Runtime 状态" }], tools: contextTools, messages: [{ role: "user", characters: 18 }], messageCount: 1, warnings: ["这是模拟的 SDK 输入快照，用于验证界面。", "不包含消息正文、隐藏推理、请求头或密钥。"] };
 const snapshot = (profile: AgentProfile) => ({ profileId: profile.id, name: profile.name, revision: profile.revision, configuration: { ...profile.configuration, customTools: catalog.tools.filter((item) => profile.customToolIds.includes(item.id)) }, defaultModel: profile.defaultModel });
 let conversations = [{ id: "preview-chat", title: "开始一个新想法", provider: "preview", model: "tao-preview", thinkingLevel: "medium", permissionMode: "ask", workspacePath: "D:/preview/project", workspaceName: "Tao 工作区", pinned: false, createdAt: Date.now(), updatedAt: Date.now(), messages: [] as unknown[], agentSnapshot: { ...snapshot(profiles[0]), revision: 1 } }];
+if (accountScenario) {
+  conversations.push({ ...conversations[0], id: "preview-archive", title: "历史研究记录", provider: "retired", model: "legacy-model",
+    agentSnapshot: snapshot(profiles[1]), messages: [{ id: "old-answer", role: "assistant", content: "这段发言来自当时的研究助手。", createdAt: Date.now() - 1000 }] });
+}
 if (showcaseScenario) {
   conversations[0].title = "新对话";
   conversations[0].workspacePath = "";
@@ -183,7 +222,12 @@ environment.__TAURI_INTERNALS__ = {
       const denied = policy?.network === "deny" || (policy?.backend && policy.backend !== "local" && policy.network !== "allow");
       const item = (state: string, label: string, detail: string, action = "web") => ({ state, label, detail, action });
       const blocked = (tool: string) => denied ? item("blocked", "联网被禁止", "当前组合的执行策略禁止工具联网。", "execution") : configuration?.toolPermissions?.[tool]?.mode === "deny" ? item("blocked", "工具被禁止", "当前组合禁止使用此工具。", "agent") : null;
-      return { search: !web?.searchEnabled ? item("disabled", "未启用", "搜索需要单独配置服务；连接模型 API 不会自动开启搜索。") : blocked("web_search") ?? (web.provider === "searxng" && !web.searxngUrl ? item("missing", "搜索未配置完整", "请填写 SearXNG 搜索接口地址。") : web.provider !== "searxng" && !policy?.allowedEnv?.includes(web.apiKeyEnv) ? item("blocked", "配置受限", "请授权搜索凭据变量。", "execution") : item("unverified", "已配置 · 待测试", "模拟配置已填写，尚未验证服务连接。")), fetch: !web?.fetchEnabled ? item("disabled", "未启用", "网页读取可单独开启，无需搜索密钥。") : blocked("web_fetch") ?? item("enabled", "已启用", "可读取公开静态网页和文本。实际可达性以读取结果为准；不支持登录和动态页面。") };
+      const search = !web?.searchEnabled ? item("disabled", "未启用", "可在组合的“联网检索”中开启搜索并选择服务。Mwmbl 无需密钥。") : blocked("web_search") ??
+        (web.provider === "mwmbl" ? item("unverified", "Mwmbl · 待测试", "公开搜索，无需密钥。") :
+        web.provider === "searxng" && !web.searxngUrl ? item("missing", "搜索未配置完整", "请填写 SearXNG 搜索接口地址。") :
+        web.provider !== "searxng" && !policy?.allowedEnv?.includes(web.apiKeyEnv) ? item("blocked", "配置受限", "请授权搜索凭据变量。", "execution") :
+        item("unverified", "已配置 · 待测试", "模拟配置已填写，尚未验证服务连接。"));
+      return { search, fetch: !web?.fetchEnabled ? item("disabled", "未启用", "网页读取可单独开启，无需搜索密钥。") : blocked("web_fetch") ?? item("enabled", "已启用", "可读取公开静态网页和文本。实际可达性以读取结果为准；不支持登录和动态页面。") };
     }
     if (command === "inspect_github_skill") {
       if (!args.source.url.startsWith("https://github.com/") || args.source.url.includes("missing")) throw new Error("仓库、版本或文件不存在/不可公开访问；本版仅支持公开仓库");
@@ -253,8 +297,36 @@ environment.__TAURI_INTERNALS__ = {
       }
       const result = { action: input.action }; previewControls.set(input.requestKey, result); return result;
     }
-    if (command === "get_app_state") return structuredClone({ conversations, settings, agentCatalog: catalog, runtimeConfiguration: profiles[0].configuration, storageWarnings: [], apiKeyConfigured: true, providerAuthConfigured: { preview: true } });
-    if (command === "list_models") return [{ provider: "preview", id: "tao-preview", name: "Tao Preview", reasoning: true, api: "openai-completions", contextWindow: 128000 }];
+    if (command === "get_app_state") {
+      readModelPreview();
+      return structuredClone({ conversations, settings, agentCatalog: catalog, runtimeConfiguration: profiles[0].configuration, storageWarnings: [], apiKeyConfigured: Boolean(previewAuth[settings.provider]), providerAuthConfigured: previewAuth });
+    }
+    if (command === "get_room_member_directory") { readModelPreview(); return structuredClone({ settings, catalog }); }
+    if (command === "list_rooms") return [];
+    if (command === "room_codex_status") return { available: false, reason: "预览环境不连接外部 Codex CLI" };
+    if (command === "list_provider_templates") return structuredClone(templateModels);
+    if (command === "list_models") {
+      const saved = settings.providers.flatMap((provider) => provider.models.map((model) => ({ ...model, provider: provider.id, api: provider.api })));
+      return modelStateKey ? [...saved, { provider: "preview", id: "runtime-only", name: "Runtime only", reasoning: false, api: "openai-completions" }] : saved;
+    }
+    if (command === "test_connection") {
+      const { providerId, providerName, baseUrl, apiKey } = args.request;
+      const account = apiKey ? fixtureAccount(apiKey) : previewAccounts[providerId];
+      if (accountScenario && !account) throw new Error("模拟接口需要测试账号凭据");
+      const models = accountScenario ? [{ id: "shared", name: "Shared", reasoning: false },
+        { id: `private-${account.toLowerCase()}`, name: `Account ${account} model`, reasoning: true }] : [{ id: "remote-preview", name: "Remote Preview", reasoning: true }];
+      return { providerId, providerName, endpoint: baseUrl, latencyMs: 1, models };
+    }
+    if (command === "save_settings") {
+      settings = structuredClone(args.settings);
+      // Keep only configuration status. Never persist typed API key values.
+      for (const [id, key] of Object.entries(args.apiKeys ?? {})) if (typeof key === "string" && key.trim()) {
+        previewAuth[id] = true;
+        if (accountScenario) previewAccounts[id] = fixtureAccount(key);
+      }
+      saveModelPreview("settings");
+      return structuredClone({ settings, providerAuthConfigured: previewAuth, apiKeyConfigured: Boolean(previewAuth[settings.provider]) });
+    }
     if (command === "get_runtime_status") return { phase: "ready", running: true, ready: true, pid: 1234, sessionCount: conversations.length, startedAt: Date.now(), nodePath: "内存预览", runtimePath: "内存预览", piPath: "内存预览", lastError: null };
     if (command === "get_sandbox_status") return { available: true, image: args.image, backend: args.backend || "docker", imageId: "preview-only", error: null };
     if (command === "initialize_windows_sandbox") return { available: true, backend: "windows", preview: true, error: null };
@@ -264,9 +336,15 @@ environment.__TAURI_INTERNALS__ = {
     if (command === "read_workspace_file") return { path: "report.md", content: previewReport, language: "markdown", size: previewReport.length };
     if (command === "plugin:event|listen") { listeners.set(callbackId, { handler: args.handler, event: args.event }); return callbackId; }
     if (command === "plugin:event|unlisten") { listeners.delete(args.eventId); return null; }
-    if (command === "get_agent_catalog") return structuredClone(catalog);
+    if (command === "get_agent_catalog") { readModelPreview(); return structuredClone(catalog); }
     if (command === "parse_agent_catalog") return JSON.parse(args.content);
-    if (command === "save_agent_catalog") { catalog = structuredClone(args.catalog); catalog.revision++; catalog.profiles.forEach((profile) => { profile.revision = Math.max(1, profile.revision); }); return structuredClone(catalog); }
+    if (command === "save_agent_catalog") { catalog = structuredClone(args.catalog); catalog.revision++; catalog.profiles.forEach((profile) => { profile.revision = Math.max(1, profile.revision); }); saveModelPreview("catalog"); return structuredClone(catalog); }
+    if (command === "set_conversation_model") {
+      const { conversationId, model, provider, thinkingLevel } = args.request;
+      const conversation = conversations.find((item) => item.id === conversationId)!;
+      Object.assign(conversation, { model, provider, thinkingLevel });
+      return structuredClone(conversation);
+    }
     if (command === "set_workspace_agent_default") { catalog.workspaceDefaults = args.profileId ? [{ workspacePath: "d:/preview/project", profileId: args.profileId }] : []; catalog.revision++; return structuredClone(catalog); }
     if (command === "set_conversation_agent") { const conversation = conversations.find((item) => item.id === args.conversationId)!; conversation.agentSnapshot = snapshot(catalog.profiles.find((item) => item.id === args.profileId)!); return structuredClone(conversation); }
     if (command === "create_conversation" || command === "create_conversation_with_workspace") { const conversation = { ...structuredClone(conversations[0]), id: crypto.randomUUID(), title: "新对话", messages: [], promptRuns: [], agentSnapshot: snapshot(catalog.profiles.find((profile) => profile.id === catalog.defaultProfileId)!) }; conversations.push(conversation); return structuredClone(conversation); }

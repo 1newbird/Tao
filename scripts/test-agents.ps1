@@ -29,6 +29,8 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $runtimeNode = Join-Path $projectRoot 'src-tauri/resources/node/node.exe'
     if (-not (Test-Path -LiteralPath $runtimeNode)) { $runtimeNode = 'node' }
+    & $runtimeNode scripts/test-room-runtime.mjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & node --experimental-strip-types --test scripts/test-context.mjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & node --experimental-strip-types --test scripts/test-skills.mjs

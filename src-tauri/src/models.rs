@@ -292,15 +292,71 @@ impl Default for RuntimeConfiguration {
     }
 }
 
+impl RuntimeConfiguration {
+    // Deserializing a saved profile with missing fields must retain its original permissions.
+    pub fn new_profile() -> Self {
+        let mut configuration = Self::default();
+        configuration.upgrade_default_web();
+        configuration
+    }
+
+    /// Upgrade an old built-in assistant's web settings without replacing its other configuration.
+    pub(crate) fn upgrade_default_web(&mut self) -> bool {
+        if self.web.defaults_version >= WebConfiguration::DEFAULTS_VERSION
+            || self.custom_tools.iter().any(|t| t.enabled && matches!(t.name.as_str(), "web_search" | "web_fetch")) {
+            return false;
+        }
+        let network_allowed = self.execution.network != "deny" && (self.execution.network != "inherit" || self.execution.backend == "local");
+        let search_rule = self.tool_permissions.get("web_search");
+        let fetch_rule = self.tool_permissions.get("web_fetch");
+        // Older versions shipped the same Mwmbl switches first without grants, then with both grants.
+        // A different provider, a single explicit grant or a nonstandard rule is distinguishable user intent.
+        let old_mwmbl = WebConfiguration {
+            defaults_version: self.web.defaults_version, search_enabled: true, fetch_enabled: true,
+            provider: "mwmbl".into(), ..Default::default()
+        };
+        let shipped_rules = match (search_rule, fetch_rule) {
+            (None, None) => true,
+            (Some(search), Some(fetch)) => search == fetch && search.mode == "allow" && search.path_scope == "any",
+            _ => false,
+        };
+        if self.web == WebConfiguration::default() {
+            if !network_allowed || search_rule.is_some() || fetch_rule.is_some()
+                || self.execution.allowed_env.contains(&self.web.api_key_env)
+                || self.execution.allowed_hosts.iter().any(|host| host.eq_ignore_ascii_case("api.search.brave.com")) { return false; }
+            self.web.provider = "mwmbl".into();
+            self.web.fetch_enabled = true;
+        } else if self.web == old_mwmbl && shipped_rules
+            && !self.execution.allowed_hosts.iter().any(|host| host.eq_ignore_ascii_case("api.mwmbl.org")) {
+            self.web.search_enabled = false;
+        } else if self.web.defaults_version != 0 || !network_allowed || self.web.provider != "mwmbl"
+            || (!self.web.search_enabled && !self.web.fetch_enabled) {
+            return false;
+        }
+        for (name, enabled) in [("web_search", self.web.search_enabled), ("web_fetch", self.web.fetch_enabled)] {
+            if enabled && network_allowed {
+                self.tool_permissions.entry(name.into()).or_insert_with(|| ToolPermissionConfiguration { mode: "allow".into(), ..Default::default() });
+            }
+        }
+        self.web.defaults_version = WebConfiguration::DEFAULTS_VERSION;
+        true
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WebConfiguration {
+    pub defaults_version: u32,
     pub search_enabled: bool,
     pub fetch_enabled: bool,
     pub api_key_env: String,
     pub provider: String,
     pub searxng_url: String,
     pub allow_private_search: bool,
+}
+
+impl WebConfiguration {
+    pub const DEFAULTS_VERSION: u32 = 2;
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -315,7 +371,7 @@ pub struct McpServerConfiguration {
     pub allowed_tools: Vec<String>,
 }
 impl Default for WebConfiguration {
-    fn default() -> Self { Self { search_enabled: false, fetch_enabled: false, api_key_env: "BRAVE_SEARCH_API_KEY".into(), provider: "brave".into(), searxng_url: String::new(), allow_private_search: false } }
+    fn default() -> Self { Self { defaults_version: 0, search_enabled: false, fetch_enabled: false, api_key_env: "BRAVE_SEARCH_API_KEY".into(), provider: "brave".into(), searxng_url: String::new(), allow_private_search: false } }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -450,6 +506,12 @@ pub struct AgentSnapshot {
     pub default_model: Option<AgentModelDefaults>,
 }
 
+impl AgentSnapshot {
+    pub(crate) fn upgrade_default_web(&mut self) -> bool {
+        self.profile_id == "default" && self.configuration.upgrade_default_web()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelDefaults {
@@ -510,7 +572,11 @@ pub struct SaveSettingsResult {
 pub struct ProviderModel {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub reasoning: bool,
+    // Older saved directories stored false both for "unsupported" and for a missing field.
+    #[serde(default)]
+    pub reasoning_declared: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,6 +602,8 @@ pub struct ModelInfo {
     pub name: String,
     pub reasoning: bool,
     pub api: String,
+    pub base_url: String,
+    pub built_in: bool,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
 }
@@ -693,6 +761,8 @@ pub struct ConnectionTestRequest {
     pub provider_name: String,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default)]
+    pub api: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -738,4 +808,6 @@ pub struct WorkspaceFile {
     pub content: String,
     pub language: String,
     pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }

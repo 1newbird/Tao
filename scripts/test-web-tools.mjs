@@ -8,11 +8,53 @@ import { once } from "node:events";
 import { createWebTools, enabledWebTools, extractPage, fetchPage, intersectWeb, isPublicAddress, isPrivateSearchAddress, readPublicUrl, requestPublicUrl, searchWeb, testWebSearch, webConfiguration } from "../src-tauri/runtime/web-tools.mjs";
 import { applyToolPolicy } from "../src-tauri/runtime/policy.mjs";
 import { restrictChildConfiguration } from "../src-tauri/runtime/multi-agent.mjs";
+import { roomWebTools } from "../src-tauri/runtime/room-runtime.mjs";
+import { inspectWebCapabilities } from "../src-tauri/runtime/capability-status.mjs";
 
 const profile = { web: { searchEnabled: true, fetchEnabled: true, apiKeyEnv: "BRAVE_SEARCH_API_KEY" }, execution: { allowedEnv: ["BRAVE_SEARCH_API_KEY"] } };
 const environment = { BRAVE_SEARCH_API_KEY: "fixture-secret-never-in-result" };
 const response = (body, type = "text/html; charset=utf-8") => ({ status: 200, headers: { "content-type": type }, body: Buffer.from(body) });
 const searxProfile = { web: { searchEnabled: true, fetchEnabled: true, provider: "searxng", searxngUrl: "https://search.example.com/sub/search" }, execution: {} };
+
+test("Mwmbl anonymous search normalizes actual v2 fields, shares its rate limit, and keeps credentials private", async () => {
+  const profile = { web: { provider: "mwmbl", searchEnabled: true, fetchEnabled: true } };
+  const times = [];
+  const request = async (url, { headers }) => {
+    times.push(performance.now());
+    assert.equal(url.origin + url.pathname, "https://api.mwmbl.org/api/v2/search/");
+    assert.deepEqual([...url.searchParams], [["q", "开源 & 科研"]]);
+    assert.deepEqual(headers, { Accept: "application/json" });
+    return response(JSON.stringify({ results: [{ url: "data:text/plain,skip" }, { title: "论文", url: "https://example.org/paper", content: "摘录" },
+      { title: "更多", url: "https://example.org/next", content: "更多" }], monthly_limit: null, monthly_usage: null }), "application/json");
+  };
+  const environment = new Proxy({}, { get() { throw new Error("anonymous search must not access credentials"); } });
+  const search = () => searchWeb({ query: "开源 & 科研", count: 1 }, profile, undefined, { request, environment });
+  const [result] = await Promise.all([search(), search()]);
+  assert.equal(times.length, 2);
+  assert(times[1] - times[0] >= 990, "anonymous requests must be spaced by one second");
+  assert.equal(result.provider, "Mwmbl");
+  assert.deepEqual(result.results, [{ title: "论文", url: "https://example.org/paper", snippet: "摘录" }]);
+  assert.equal(inspectWebCapabilities(profile, environment).search.state, "unverified");
+  assert.equal(intersectWeb(profile.web, { ...profile.web, searxngUrl: "https://unused.example/search" }).searchEnabled, true);
+  const names = (p) => roomWebTools(p).map((t) => t.name);
+  const fresh = { ...profile, toolPermissions: { web_search:{mode:"allow"}, web_fetch:{mode:"allow"} } };
+  assert.deepEqual(names(fresh), ["web_search","web_fetch"]);
+  assert.deepEqual(names({ ...fresh, toolPermissions: { web_search:{mode:"ask"}, web_fetch:{mode:"deny"} } }), []);
+  assert.deepEqual(names({ ...fresh, execution:{backend:"docker",network:"inherit"} }), []);
+  assert.deepEqual(names({ ...fresh, execution:{allowedHosts:["example.org"]} }), ["web_fetch"]);
+  assert.deepEqual(names({ ...fresh, web:{...fresh.web, searchEnabled:false} }), ["web_fetch"]);
+  assert.deepEqual(names({ ...fresh, web:{...fresh.web, provider:"brave"} }), ["web_fetch"]);
+  assert.equal("freshness" in roomWebTools(fresh)[0].parameters.properties, false);
+  await assert.rejects(searchWeb({ query:"x",freshness:"pd" },profile),/不支持按时间/);
+  await assert.rejects(searchWeb({ query:"x" }, { ...profile, execution:{network:"deny"} }), /禁止/);
+  await assert.rejects(searchWeb({ query:"x" }, { ...profile, execution:{allowedHosts:["example.org"]} }), /域名/);
+  const cancelled = new AbortController();
+  const queued = searchWeb({ query:"cancelled" }, profile, cancelled.signal, {request});
+  cancelled.abort();
+  await assert.rejects(queued, {name:"AbortError"});
+  const limited = { request: async () => ({status:429,headers:{},body:Buffer.alloc(0)}) };
+  await assert.rejects(testWebSearch(profile,undefined,limited), /Mwmbl.*429/);
+});
 
 test("SearXNG adapter normalizes results, maps filters, reports partial failures and fetches citation sources", async () => {
   let sent;

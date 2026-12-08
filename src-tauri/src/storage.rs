@@ -77,7 +77,7 @@ pub fn get_app_state(app: &AppHandle) -> Result<AppState, String> {
 pub(crate) fn load_runtime_configuration_at(root: &Path) -> Result<RuntimeConfiguration, String> {
     let path = root.join("runtime").join("profile.json");
     if !path.exists() {
-        return Ok(RuntimeConfiguration::default());
+        return Ok(RuntimeConfiguration::new_profile());
     }
     let content = fs::read_to_string(&path)
         .map_err(|error| format!("无法读取 Runtime 配置：{error}"))?;
@@ -98,7 +98,9 @@ pub fn save_runtime_configuration(
     {
         return Err("提示词内容不能超过 100000 个字符".to_string());
     }
-    let configuration = normalize_runtime_configuration(configuration)?;
+    let mut configuration = normalize_runtime_configuration(configuration)?;
+    // An explicit save in this version is a user choice, including switching both tools off.
+    configuration.web.defaults_version = configuration.web.defaults_version.max(crate::models::WebConfiguration::DEFAULTS_VERSION);
     let runtime_dir = app_data_root(app)?.join("runtime");
     fs::create_dir_all(&runtime_dir)
         .map_err(|error| format!("无法创建 Runtime 配置目录：{error}"))?;
@@ -130,7 +132,7 @@ pub(crate) fn normalize_runtime_configuration(
         let mut seen = std::collections::HashSet::new();
         server.allowed_tools.retain(|name| seen.insert(name.clone()));
     }
-    if !matches!(configuration.web.provider.as_str(), "brave" | "searxng") { return Err("搜索来源无效".into()); }
+    if !matches!(configuration.web.provider.as_str(), "mwmbl" | "brave" | "searxng") { return Err("搜索来源无效".into()); }
     let endpoint = configuration.web.searxng_url.trim();
     if !endpoint.is_empty() {
         let url = tauri::Url::parse(endpoint).map_err(|_| "SearXNG 搜索接口地址无效")?;
@@ -573,33 +575,12 @@ pub fn rename_workspace(
 }
 
 pub fn save_settings(app: &AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
-    let provider = settings.provider.trim();
-    let model = settings.model.trim();
-    if provider.is_empty() || model.is_empty() {
-        return Err("Provider 和 Model 不能为空".to_string());
+    let settings = normalize_settings(settings, false)?;
+    for profile in &settings.providers {
+        if !profile.base_url.is_empty() {
+            crate::pi::validate_base_url(&profile.base_url)?;
+        }
     }
-
-    let settings = AppSettings {
-        provider: provider.to_string(),
-        model: model.to_string(),
-        base_url: settings.base_url.trim().trim_end_matches('/').to_string(),
-        api: settings.api.trim().to_string(),
-        thinking_level: settings.thinking_level.trim().to_string(),
-        permission_timeout_ms: normalize_permission_timeout_ms(settings.permission_timeout_ms),
-        accent_color: settings.accent_color.trim().to_string(),
-        theme: settings.theme.trim().to_string(),
-        providers: settings.providers.clone(),
-    };
-    if !matches!(settings.api.as_str(), "openai-completions" | "openai-responses") {
-        return Err("API 协议无效".to_string());
-    }
-    if !matches!(
-        settings.thinking_level.as_str(),
-        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    ) {
-        return Err("思考模式无效".to_string());
-    }
-    let settings = normalize_settings(settings)?;
     let path = app_data_root(app)?.join("tao.json");
     write_json(&path, &settings, "设置")?;
     Ok(settings)
@@ -666,7 +647,11 @@ pub fn has_api_key(app: &AppHandle, provider: &str) -> Result<bool, String> {
 }
 
 pub fn load_api_key(app: &AppHandle, provider: &str) -> Result<Option<String>, String> {
-    let path = app_data_root(app)?.join("auth.json");
+    load_api_key_at(&app_data_root(app)?, provider)
+}
+
+fn load_api_key_at(root: &Path, provider: &str) -> Result<Option<String>, String> {
+    let path = root.join("auth.json");
     if !path.exists() {
         return Ok(None);
     }
@@ -688,20 +673,38 @@ pub fn credential_provider(settings: &AppSettings) -> &str {
 }
 
 pub fn load_settings(app: &AppHandle) -> Result<AppSettings, String> {
-    normalize_settings(load_raw_settings(app)?)
+    load_settings_at(&app_data_root(app)?)
 }
 
-fn load_raw_settings(app: &AppHandle) -> Result<AppSettings, String> {
-    let path = app_data_root(app)?.join("tao.json");
-    if !path.exists() {
-        return Ok(AppSettings::default());
+fn load_settings_at(root: &Path) -> Result<AppSettings, String> {
+    let path = root.join("tao.json");
+    let (mut settings, legacy) = if path.exists() {
+        let content = fs::read_to_string(path).map_err(|error| format!("无法读取设置：{error}"))?;
+        let raw: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|error| format!("设置数据损坏：{error}"))?;
+        let legacy = raw.get("providers").is_none();
+        (serde_json::from_value(raw).map_err(|error| format!("设置数据损坏：{error}"))?, legacy)
+    } else {
+        (AppSettings::default(), true)
+    };
+    // Previously the settings form could persist arbitrary secondary-provider
+    // protocols. Its reader treated them as OpenAI-compatible. Keep this
+    // conversion on historical reads only; new submissions are validated.
+    for profile in &mut settings.providers {
+        if !valid_api(profile.api.trim()) {
+            profile.api = "openai-completions".into();
+        }
     }
-
-    let content = fs::read_to_string(&path).map_err(|error| format!("无法读取设置：{error}"))?;
-    serde_json::from_str(&content).map_err(|error| format!("设置数据损坏：{error}"))
+    // Old versions could store only a credential and the built-in default pair.
+    // A saved empty list is explicit, even if an unused credential still exists.
+    let defaults = AppSettings::default();
+    let migrate_default_profile = legacy && (settings.provider.trim() != defaults.provider
+        || settings.model.trim() != defaults.model || !settings.base_url.trim().is_empty()
+        || settings.api.trim() != defaults.api || load_api_key_at(root, &settings.provider)?.is_some());
+    normalize_settings(settings, migrate_default_profile)
 }
 
-fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> {
+fn normalize_settings(mut settings: AppSettings, migrate_default_profile: bool) -> Result<AppSettings, String> {
     settings.provider = settings.provider.trim().to_string();
     settings.model = settings.model.trim().to_string();
     settings.base_url = settings
@@ -716,14 +719,14 @@ fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> 
     settings.accent_color = settings.accent_color.trim().to_ascii_lowercase();
     settings.theme = settings.theme.trim().to_ascii_lowercase();
 
-    if settings.provider.is_empty() || settings.model.is_empty() {
-        return Err("Provider 鍜?Model 涓嶈兘涓虹┖".to_string());
+    if migrate_default_profile && (settings.provider.is_empty() || settings.model.is_empty()) {
+        return Err("Provider 和 Model 不能为空".to_string());
     }
     if !valid_api(settings.api.as_str()) {
-        return Err("API 鍗忚鏃犳晥".to_string());
+        return Err("API 协议无效".to_string());
     }
     if !valid_thinking_level(settings.thinking_level.as_str()) {
-        return Err("invalid thinking level".to_string());
+        return Err("思考模式无效".to_string());
     }
     if !valid_accent_color(settings.accent_color.as_str()) {
         return Err("外观强调色无效".to_string());
@@ -733,8 +736,9 @@ fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> 
     }
 
     let mut profiles = Vec::new();
+    let defaults = AppSettings::default();
     for profile in settings.providers {
-        let Some(profile) = normalize_provider_profile(profile) else {
+        let Some(profile) = normalize_provider_profile(profile)? else {
             continue;
         };
         if profiles.iter().any(|item: &ProviderProfile| item.id == profile.id) {
@@ -743,21 +747,7 @@ fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> 
         profiles.push(profile);
     }
 
-    if let Some(profile) = profiles.iter_mut().find(|profile| profile.id == settings.provider) {
-        if settings.base_url.is_empty() && !profile.base_url.is_empty() {
-            settings.base_url = profile.base_url.clone();
-        } else {
-            profile.base_url = settings.base_url.clone();
-        }
-        if settings.api == "openai-completions" && profile.api != settings.api {
-            settings.api = profile.api.clone();
-        } else {
-            profile.api = settings.api.clone();
-        }
-        if !profile.models.iter().any(|model| model.id == settings.model) {
-            profile.models.push(default_provider_model(&settings.model));
-        }
-    } else {
+    if migrate_default_profile && profiles.is_empty() {
         profiles.push(ProviderProfile {
             id: settings.provider.clone(),
             name: settings.provider.clone(),
@@ -766,15 +756,34 @@ fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> 
             models: vec![default_provider_model(&settings.model)],
         });
     }
+    let ready = profiles.iter().filter_map(|profile| profile.models.first().map(|model| (profile, model)));
+    let active = ready.clone().find(|(profile, _)| profile.id == settings.provider)
+        .or_else(|| ready.into_iter().next());
+    if let Some((profile, first_model)) = active {
+        let chosen = if profile.id == settings.provider && profile.models.iter().any(|model| model.id == settings.model) {
+            settings.model.clone()
+        } else {
+            first_model.id.clone()
+        };
+        settings.provider = profile.id.clone();
+        settings.model = chosen;
+        settings.api = profile.api.clone();
+        settings.base_url = profile.base_url.clone();
+    } else {
+        settings.provider = defaults.provider;
+        settings.model = defaults.model;
+        settings.api = defaults.api;
+        settings.base_url = defaults.base_url;
+    }
 
     settings.providers = profiles;
     Ok(settings)
 }
 
-fn normalize_provider_profile(mut profile: ProviderProfile) -> Option<ProviderProfile> {
+fn normalize_provider_profile(mut profile: ProviderProfile) -> Result<Option<ProviderProfile>, String> {
     profile.id = profile.id.trim().to_string();
     if profile.id.is_empty() {
-        return None;
+        return Ok(None);
     }
     profile.name = profile.name.trim().to_string();
     if profile.name.is_empty() {
@@ -787,10 +796,10 @@ fn normalize_provider_profile(mut profile: ProviderProfile) -> Option<ProviderPr
         .to_string();
     profile.api = profile.api.trim().to_string();
     if !valid_api(profile.api.as_str()) {
-        profile.api = "openai-completions".to_string();
+        return Err(format!("Provider {} 的 API 协议无效：{}", profile.id, profile.api));
     }
     profile.models = normalize_models(profile.models);
-    Some(profile)
+    Ok(Some(profile))
 }
 
 fn normalize_models(models: Vec<ProviderModel>) -> Vec<ProviderModel> {
@@ -818,16 +827,17 @@ fn default_provider_model(model: &str) -> ProviderModel {
         id: model.to_string(),
         name: model.to_string(),
         reasoning: false,
+        reasoning_declared: false,
         context_window: Some(128_000),
         max_tokens: Some(16_384),
     }
 }
 
-fn valid_api(api: &str) -> bool {
-    matches!(api, "openai-completions" | "openai-responses")
+pub(crate) fn valid_api(api: &str) -> bool {
+    matches!(api, "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai")
 }
 
-fn valid_thinking_level(level: &str) -> bool {
+pub(crate) fn valid_thinking_level(level: &str) -> bool {
     matches!(level, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
 }
 
@@ -843,15 +853,9 @@ pub fn provider_auth_status(
     app: &AppHandle,
     settings: &AppSettings,
 ) -> Result<BTreeMap<String, bool>, String> {
-    let mut provider_ids = BTreeMap::new();
-    provider_ids.insert(settings.provider.clone(), ());
-    for provider in &settings.providers {
-        provider_ids.insert(provider.id.clone(), ());
-    }
-
     let mut status = BTreeMap::new();
-    for provider in provider_ids.keys() {
-        status.insert(provider.clone(), has_api_key(app, provider)?);
+    for profile in &settings.providers {
+        status.insert(profile.id.clone(), has_api_key(app, &profile.id)?);
     }
     Ok(status)
 }
@@ -1269,6 +1273,107 @@ pub(crate) fn write_json<T: serde::Serialize>(path: &Path, value: &T, label: &st
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
+
+    #[test]
+    fn empty_install_and_appearance_save_do_not_configure_openai() {
+        let root = std::env::temp_dir().join(new_id("tao-provider-test"));
+        let mut fresh = load_settings_at(&root).unwrap();
+        assert_eq!(fresh.provider, "openai");
+        assert!(fresh.providers.is_empty());
+        fresh.theme = "dark".into();
+        fresh = normalize_settings(fresh, false).unwrap();
+        assert!(fresh.providers.is_empty());
+        write_json(&root.join("tao.json"), &fresh, "测试").unwrap();
+        write_json(&root.join("auth.json"), &serde_json::json!({"openai":{"type":"api_key","key":"fixture-only"}}), "测试").unwrap();
+        assert!(load_settings_at(&root).unwrap().providers.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_protocol_in_an_old_secondary_profile_does_not_block_startup() {
+        let root = std::env::temp_dir().join(new_id("tao-old-protocol-test"));
+        let raw = serde_json::json!({
+            "provider":"selected","model":"one","providers":[
+                {"id":"selected","name":"Selected","api":"openai-responses","baseUrl":"https://example.org/v1",
+                 "models":[{"id":"one","name":"One","reasoning":false}]},
+                {"id":"old","name":"Old","api":"legacy-unknown","baseUrl":"https://example.org/v2","models":[]},
+                {"id":"native","name":"Native","api":"anthropic-messages","baseUrl":"https://example.org","models":[]}
+            ]
+        });
+        let path = root.join("tao.json");
+        write_json(&path, &raw, "测试").unwrap();
+        let settings = load_settings_at(&root).unwrap();
+        assert_eq!(settings.provider, "selected");
+        assert_eq!(settings.providers[1].api, "openai-completions");
+        assert_eq!(settings.providers[2].api, "anthropic-messages");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(), raw);
+        let submitted: AppSettings = serde_json::from_value(raw).unwrap();
+        assert!(normalize_settings(submitted, false).unwrap_err().contains("legacy-unknown"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_defaults_with_a_credential_or_explicit_endpoint_are_preserved() {
+        let root = std::env::temp_dir().join(new_id("tao-legacy-provider-test"));
+        let settings = root.join("tao.json");
+        write_json(&settings, &serde_json::json!({"provider":"openai","model":"gpt-4o-mini"}), "测试").unwrap();
+        assert!(load_settings_at(&root).unwrap().providers.is_empty());
+        write_json(&root.join("auth.json"), &serde_json::json!({"openai":{"type":"api_key","key":"fixture-only"}}), "测试").unwrap();
+        assert_eq!(load_settings_at(&root).unwrap().providers[0].models[0].id, "gpt-4o-mini");
+        write_json(&settings, &serde_json::json!({"provider":"local","model":"local-model","baseUrl":"http://127.0.0.1:8000/v1"}), "测试").unwrap();
+        let local = load_settings_at(&root).unwrap();
+        assert_eq!(local.providers[0].base_url, "http://127.0.0.1:8000/v1");
+        assert_eq!(local.providers[0].models[0].id, "local-model");
+        write_json(&settings, &serde_json::json!({"providers":[{
+            "id":"openai","name":"OpenAI","api":"openai-responses","baseUrl":"https://example.org",
+            "models":[{"id":"selected","name":"Selected","reasoning":false}]
+        }]}), "测试").unwrap();
+        let configured = load_settings_at(&root).unwrap();
+        assert_eq!(configured.model, "selected");
+        assert_eq!(configured.providers[0].models.len(), 1);
+        let mut stale = configured;
+        stale.provider = "removed".into();
+        stale.model = "old-id".into();
+        stale.base_url = "https://old.example/v1".into();
+        let repaired = normalize_settings(stale.clone(), false).unwrap();
+        assert_eq!(repaired.providers.len(), 1);
+        assert_eq!(repaired.provider, "openai");
+        assert_eq!(repaired.model, "selected");
+        assert_eq!(repaired.base_url, "https://example.org");
+        assert_eq!(repaired.api, "openai-responses");
+        stale.providers.clear();
+        write_json(&settings, &stale, "测试").unwrap();
+        let empty = load_settings_at(&root).unwrap();
+        assert!(empty.providers.is_empty() && empty.base_url.is_empty());
+        assert_eq!(empty.model, AppSettings::default().model);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_model_lists_survive_old_selections_and_empty_refreshes() {
+        let root = std::env::temp_dir().join(new_id("tao-model-directory"));
+        let path = root.join("tao.json");
+        let models = ["new", "global", "other"].map(default_provider_model);
+        write_json(&path, &serde_json::json!({
+            "provider":"gateway", "model":"global", "providers":[
+                {"id":"gateway", "name":"Gateway", "baseUrl":"", "api":"openai-completions",
+                 "models":models, "enabledModelIds":[]},
+                {"id":"another", "name":"Another", "baseUrl":"", "api":"openai-completions",
+                 "models":[default_provider_model("custom")], "enabledModelIds":["obsolete"]}
+            ]
+        }), "测试").unwrap();
+        let mut settings = load_settings_at(&root).unwrap();
+        let ids: Vec<_> = settings.providers[0].models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["new", "global", "other"]);
+        assert_eq!(settings.model, "global");
+        settings.providers[0].models.clear();
+        write_json(&path, &settings, "测试").unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("enabledModelIds"));
+        let restored = load_settings_at(&root).unwrap();
+        assert!(restored.providers[0].models.is_empty());
+        assert_eq!((restored.provider.as_str(), restored.model.as_str()), ("another","custom"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn atomic_replace_and_failed_save_preserve_existing_data() {

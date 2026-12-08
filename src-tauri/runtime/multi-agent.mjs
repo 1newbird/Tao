@@ -66,7 +66,7 @@ export function userCommandFingerprint(command) {
 export const CHILD_COORDINATION_TOOLS = ["list_agents", "send_message", "read_agent_messages", "cancel_agent", "list_tasks", "claim_task"];
 export const COORDINATION_TOOLS = ["spawn_agent", "get_agent_status", "wait_agent", "cancel_agent", "review_agent_task", "list_agents", "send_message", "read_agent_messages", "followup_task", "create_task", "list_tasks", "claim_task", "assign_task", "retry_agent_task", "cancel_task"];
 const MESSAGE_KINDS = ["finding", "question", "suggestion", "reply", "cancel_request", "notice"];
-const BUILTINS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
+export const BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"];
 const TERMINAL = new Set(["submitted", "failed", "cancelled", "interrupted"]);
 const TASK_TERMINAL = new Set([...TERMINAL, "accepted", "rejected"]);
 export const DEFAULT_DELEGATION = Object.freeze({ enabled: false, allowedProfileIds: [], maxConcurrent: 3, maxTasks: 8, timeoutMs: 600_000, maxTurns: 32 });
@@ -81,7 +81,7 @@ export function delegationOptions(value = {}) {
 }
 
 function availableBuiltins(profile) {
-  return profile.toolMode === "custom" ? BUILTINS.filter((name) => profile.enabledTools?.includes(name)) : ["read", "bash", "edit", "write"];
+  return profile.toolMode === "custom" ? BUILTIN_TOOL_NAMES.filter((name) => profile.enabledTools?.includes(name)) : BUILTIN_TOOL_NAMES;
 }
 
 function canonical(value) {
@@ -116,7 +116,7 @@ export function restrictChildConfiguration(parent, child) {
     return upper ? [{ ...tool, permissionMode: upperMode === "deny" || ownMode === "deny" ? "deny" : upperMode === "ask" || ownMode === "ask" ? "ask" : "allow" }] : [];
   });
   result.toolPermissions = {};
-  for (const name of [...BUILTINS, ...WEB_TOOL_NAMES, ...MCP_TOOL_NAMES, ...COORDINATION_TOOLS, DOCS_TOOL_NAME, ...result.customTools.map((tool) => tool.name)]) {
+  for (const name of [...BUILTIN_TOOL_NAMES, ...WEB_TOOL_NAMES, ...MCP_TOOL_NAMES, ...COORDINATION_TOOLS, DOCS_TOOL_NAME, ...result.customTools.map((tool) => tool.name)]) {
     const upper = parent.toolPermissions?.[name];
     const own = child.toolPermissions?.[name];
     result.toolPermissions[name] = {
